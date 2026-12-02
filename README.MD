@@ -1125,32 +1125,238 @@ npm test
 
 La aplicación utiliza el puerto 3000 de forma predeterminada y PostgreSQL está disponible en el puerto local 5433.
 
-## Desafío opcional: Refresh Tokens
+## Desafío — Refresh Tokens: rotación y revocación de sesiones
 
-La Clase 9 introduce como desafío adicional la implementación de Refresh Tokens.
+### Descripción
 
-Esta funcionalidad no forma parte de la implementación actual.
+Se implementó un sistema de autenticación basado en dos tokens con responsabilidades diferentes:
 
-Como posible mejora futura se contempla:
+- **Access Token:** JWT de corta duración utilizado para autorizar las peticiones a los recursos protegidos.
+- **Refresh Token:** token opaco de larga duración que permite renovar el Access Token sin solicitar nuevamente las credenciales del usuario.
 
-- Persistir hashes de Refresh Tokens.
-- Implementar `POST /api/auth/refresh`.
-- Incorporar rotación y revocación.
-- Implementar `POST /api/auth/logout`.
-- Gestionar sesiones mediante cookies seguras.
+La implementación incorpora persistencia de Refresh Tokens en PostgreSQL, rotación automática, revocación de sesiones y detección de reutilización de tokens revocados.
 
-## Estado de la Tarea 015
+### Access Token vs. Refresh Token
 
-- [x] Persistencia de usuarios y hashing de contraseñas.
-- [x] Roles ADMIN, DOCTOR y RECEPTIONIST.
-- [x] Estado activo de usuarios.
-- [x] Login con emisión de JWT.
-- [x] Endpoint `/api/auth/me`.
-- [x] Middlewares de autenticación y autorización.
-- [x] Protección de recursos hospitalarios.
-- [x] Eliminación de autorización simulada.
-- [x] Helmet y rate limiting.
-- [x] Swagger con Bearer Authentication.
-- [x] Pruebas manuales con Postman.
-- [x] Tests automatizados de integración.
-- [ ] Revisión final del repositorio y publicación de la entrega.
+| Característica | Access Token | Refresh Token |
+|---|---|---|
+| Propósito | Autorizar peticiones HTTP | Renovar el Access Token |
+| Duración | 15 minutos | 7 días |
+| Formato | JWT firmado con HS256 | Token aleatorio opaco |
+| Validación | Firma, expiración, issuer y audience | Hash SHA-256 y estado en PostgreSQL |
+| Almacenamiento | Cliente | Hash en PostgreSQL |
+| Transporte | Authorization: Bearer | Cookie HttpOnly |
+
+### Persistencia de Refresh Tokens
+
+Se incorporó el modelo `RefreshToken`, asociado al modelo `User`.
+
+Tabla: `refresh_tokens`
+
+| Campo | Descripción |
+|---|---|
+| id | Identificador del registro |
+| user_id | Usuario propietario |
+| token_hash | Hash SHA-256 del Refresh Token |
+| expires_at | Fecha de vencimiento |
+| revoked_at | Fecha de revocación; NULL si está activo |
+| created_at | Fecha de creación |
+| updated_at | Fecha de actualización |
+
+El token original se genera mediante `crypto.randomBytes(48).toString("base64url")`.
+
+Para almacenarlo se calcula un hash SHA-256. El valor original nunca se persiste en PostgreSQL.
+
+### Configuración de la cookie
+
+El Refresh Token se entrega mediante una cookie con los siguientes atributos:
+
+| Propiedad | Configuración |
+|---|---|
+| Nombre | `refreshtoken` |
+| HttpOnly | true |
+| Secure | true en producción |
+| SameSite | Strict |
+| Path | `/api/auth` |
+| Max-Age | 7 días |
+
+La cookie HttpOnly evita que JavaScript del navegador pueda acceder directamente al Refresh Token.
+
+En producción se requiere HTTPS. Los clientes web deben utilizar el envío de credenciales y respetar las políticas CORS y las protecciones CSRF correspondientes.
+
+### Endpoints implementados
+
+#### POST /api/auth/login
+
+Autentica al usuario mediante email y contraseña.
+
+1. Busca el usuario en PostgreSQL.
+2. Verifica la contraseña mediante bcrypt.
+3. Comprueba que la cuenta esté activa.
+4. Genera un Access Token JWT.
+5. Genera un Refresh Token aleatorio.
+6. Guarda su hash en `refresh_tokens`.
+7. Establece la cookie HttpOnly.
+
+Respuesta HTTP 200:
+
+```json
+{
+  "accessToken": "eyJhbGciOiJIUzI1NiIs...",
+  "tokenType": "Bearer",
+  "expiresIn": 900
+}
+```
+
+El Refresh Token se entrega mediante `Set-Cookie`, no dentro del JSON.
+
+#### POST /api/auth/refresh
+
+Renueva la sesión utilizando exclusivamente la cookie Refresh Token.
+
+El procedimiento:
+
+1. Recupera la cookie `refreshtoken`.
+2. Calcula su hash SHA-256.
+3. Busca el registro correspondiente en PostgreSQL.
+4. Comprueba que exista, que no haya expirado y que no esté revocado.
+5. Recupera el usuario y verifica que continúe activo.
+6. Revoca el Refresh Token utilizado.
+7. Genera y persiste un nuevo Refresh Token.
+8. Emite un nuevo Access Token.
+9. Establece una nueva cookie HttpOnly.
+
+Las operaciones de rotación se ejecutan dentro de una transacción de Sequelize, con bloqueo del registro para evitar rotaciones concurrentes exitosas del mismo token.
+
+Respuesta HTTP 200:
+
+```json
+{
+  "accessToken": "eyJhbGciOiJIUzI1NiIs...",
+  "tokenType": "Bearer",
+  "expiresIn": 900
+}
+```
+
+El servidor devuelve una nueva cookie `refreshtoken`.
+
+Si el token no existe, expiró o fue revocado, responde HTTP 401 con `INVALID_REFRESH_TOKEN`.
+
+#### Detección de reutilización
+
+Si un Refresh Token que ya fue revocado vuelve a presentarse, el servidor interpreta el evento como una posible reutilización de un token comprometido.
+
+En ese caso:
+
+- Revoca todas las sesiones activas del usuario.
+- Devuelve HTTP 401.
+- Elimina la cookie presentada.
+
+Esta política permite invalidar preventivamente las sesiones restantes ante una posible filtración del token.
+
+Los Access Tokens previamente emitidos no se revocan automáticamente: mantienen su validez hasta su expiración, con una duración máxima de 15 minutos.
+
+#### POST /api/auth/logout
+
+Cierra la sesión actual.
+
+1. Recupera la cookie `refreshtoken`.
+2. Calcula su hash.
+3. Busca el registro en PostgreSQL.
+4. Si está activo, establece `revoked_at`.
+5. Limpia la cookie del cliente.
+6. Responde HTTP 204 No Content.
+
+El cierre de sesión revoca la sesión correspondiente al Refresh Token presentado. Las demás sesiones del usuario permanecen activas, salvo que se detecte reutilización de un token revocado.
+
+### Flujo completo de autenticación
+
+1. El usuario inicia sesión mediante `POST /api/auth/login`.
+2. Recibe un Access Token de 15 minutos y una cookie Refresh Token de 7 días.
+3. Utiliza el Access Token para acceder a los recursos protegidos.
+4. Cuando necesita renovar la sesión, ejecuta `POST /api/auth/refresh`.
+5. El servidor revoca el Refresh Token anterior y entrega un nuevo par.
+6. Cuando el usuario cierra sesión, ejecuta `POST /api/auth/logout`.
+7. El Refresh Token queda revocado y la cookie se elimina.
+
+### Seguridad
+
+La implementación incorpora:
+
+- Hash SHA-256 de Refresh Tokens.
+- Generación de tokens mediante `crypto.randomBytes`.
+- Persistencia de sesiones en PostgreSQL.
+- Rotación mediante transacciones.
+- Bloqueo de registros durante la renovación.
+- Detección de reutilización de tokens revocados.
+- Revocación de todas las sesiones activas ante una reutilización detectada.
+- Cookies HttpOnly, SameSite Strict y Secure en producción.
+- Verificación del estado activo del usuario.
+- Respuestas de error estandarizadas.
+- Separación entre Access Token y Refresh Token.
+
+### Documentación OpenAPI
+
+Los endpoints de autenticación y renovación están documentados en:
+
+`docs/openapi.yaml`
+
+Se utilizan dos esquemas de seguridad:
+
+- `bearerAuth`: JWT para acceder a los recursos protegidos.
+- `refreshCookie`: cookie HttpOnly para renovar o cerrar sesiones.
+
+Swagger UI permite consultar y probar los endpoints de autenticación.
+
+Disponible en:
+
+http://localhost:3000/docs
+
+### Pruebas de Refresh Tokens
+
+Se incorporaron pruebas automatizadas con Node.js Test Runner y Supertest para comprobar:
+
+- Login y persistencia del hash.
+- Emisión de la cookie HttpOnly.
+- Rotación del Refresh Token.
+- Revocación del token anterior.
+- Logout y limpieza de la cookie.
+- Rechazo de tokens revocados.
+- Detección de reutilización.
+- Revocación de todas las sesiones activas.
+- Rechazo de Refresh Tokens vencidos.
+
+Las pruebas se ejecutan exclusivamente contra `hospital_test`.
+
+Comando:
+
+```powershell
+npm test
+```
+
+Resultado de la última ejecución:
+
+- 29 tests aprobados.
+- 0 tests fallidos.
+
+### Pruebas con Postman
+
+La colección de Postman incorpora un flujo específico para Refresh Tokens:
+
+- Login y captura de cookie.
+- Renovación de Access Token.
+- Rotación de Refresh Token.
+- Reutilización de un token revocado.
+- Revocación de sesiones restantes.
+- Logout.
+- Rechazo de tokens revocados.
+- Renovación sin cookie.
+
+Los archivos se encuentran en:
+
+- `docs/postman/Hospital-API.postman_collection.json`
+- `docs/postman/Local.postman_environment.json`
+
+Las credenciales y tokens utilizados durante las pruebas no deben incluirse en el repositorio.
+
+
