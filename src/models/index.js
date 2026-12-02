@@ -6,6 +6,7 @@ import { Patient } from "./patient.model.js";
 import { Doctor } from "./doctor.model.js";
 import { Nurse } from "./nurse.model.js";
 import { Appointment } from "./appointment.model.js";
+import { RefreshToken } from "./refresh-token.model.js"
 
 // Una especialidad tiene muchos medicos
 Specialty.hasMany(Doctor, {
@@ -55,6 +56,26 @@ Appointment.belongsTo(Doctor, {
     onUpdate: "CASCADE",
 });
 
+User.hasMany(RefreshToken, {
+    foreignKey: {
+        name: "userId",
+        allowNull: false,
+    },
+    as: "refreshTokens",
+    onDelete: "CASCADE",
+    onUpdate: "CASCADE",
+});
+
+RefreshToken.belongsTo(User, {
+    foreignKey: {
+        name: "userId",
+        allowNull: false
+    },
+    as: "user",
+    onDelete: "CASCADE",
+    onUpdate: "CASCADE",
+});
+
 export {
     sequelize,
     User,
@@ -63,4 +84,5 @@ export {
     Doctor,
     Nurse,
     Appointment,
+    RefreshToken,
 };

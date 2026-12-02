@@ -5,14 +5,17 @@ import { issueAccessToken, verifyAccessToken } from "../src/utils/jwt.js";
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import request from "supertest";
-
 import { createApp } from "../src/app.js";
-import { sequelize, Specialty } from "../src/models/index.js";
-
+import { sequelize, Specialty, RefreshToken } from "../src/models/index.js";
 import {
     prepareTestDatabase,
     cleanTestDatabase,
 } from "./setup.js";
+import {
+    generateRefreshToken,
+    hashRefreshToken,
+    REFRESH_COOKIE_NAME,
+} from "../src/utils/refresh-token.js"
 
 const app = createApp();
 let databaseReady = false;
@@ -81,7 +84,7 @@ const api = {
         request(app)
             .post(path)
             .set("Authorization", `Bearer ${adminToken}`),
-    patch: (path) => 
+    patch: (path) =>
         request(app)
             .patch(path)
             .set("Authorization", `Bearer ${adminToken}`),
@@ -90,6 +93,20 @@ const api = {
             .delete(path)
             .set("Authorization", `Bearer ${adminToken}`),
 };
+
+async function createRefreshTestUser(email) {
+    const password = "RefreshTest2026!";
+
+    const user = await User.create({
+        name: "Refresh Test",
+        email,
+        password: await bcrypt.hash(password, 12),
+        role: "ADMIN",
+        isActive: true,
+    });
+
+    return { user, password };
+}
 
 // TEST 1 - Health
 test("GET /api/health responde 200", async () => {
@@ -192,7 +209,7 @@ test("Documento duplicado devuelve 409", async () => {
     const response = await api
         .post("/api/patients")
         .send(patientData)
-        .expect(409);   
+        .expect(409);
 
     assert.equal(
         response.body.error.code,
@@ -772,229 +789,551 @@ test("Specialties: listado y detalle", async () => {
 
 // TEST 15 - Login con JWT
 test("Auth: login devuelve un JWT válido", async () => {
-  const response = await request(app)
-    .post("/api/auth/login")
-    .send({
-      email: "admin@test.local",
-      password: "TestPassword2026!",
-    })
-    .expect(200);
+    const response = await request(app)
+        .post("/api/auth/login")
+        .send({
+            email: "admin@test.local",
+            password: "TestPassword2026!",
+        })
+        .expect(200);
 
-  assert.equal(response.body.tokenType, "Bearer");
-  assert.equal(response.body.expiresIn, 900);
-  assert.ok(response.body.accessToken);
+    assert.equal(response.body.tokenType, "Bearer");
+    assert.equal(response.body.expiresIn, 900);
+    assert.ok(response.body.accessToken);
 
-  const payload = verifyAccessToken(
-    response.body.accessToken
-  );
+    const payload = verifyAccessToken(
+        response.body.accessToken
+    );
 
-  assert.equal(payload.sub, String(adminId));
-  assert.equal(payload.role, "ADMIN");
-  assert.equal(payload.iss, "hospital-api");
-  assert.equal(payload.aud, "hospital-clients");
+    assert.equal(payload.sub, String(adminId));
+    assert.equal(payload.role, "ADMIN");
+    assert.equal(payload.iss, "hospital-api");
+    assert.equal(payload.aud, "hospital-clients");
 });
 
 // TEST 16 - Usuario autenticado
 test("Auth: GET /me devuelve el perfil público", async () => {
-  const response = await request(app)
-    .get("/api/auth/me")
-    .set("Authorization", `Bearer ${adminToken}`)
-    .expect(200);
+    const response = await request(app)
+        .get("/api/auth/me")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .expect(200);
 
-  assert.equal(response.body.data.id, adminId);
-  assert.equal(response.body.data.role, "ADMIN");
+    assert.equal(response.body.data.id, adminId);
+    assert.equal(response.body.data.role, "ADMIN");
 
-  // Nunca debe exponerse la contraseña
-  assert.equal(response.body.data.password, undefined);
+    // Nunca debe exponerse la contraseña
+    assert.equal(response.body.data.password, undefined);
 });
 
 // TEST 17 - Sin token
 test("Auth: sin token devuelve 401", async () => {
-  const response = await request(app)
-    .get("/api/patients")
-    .expect(401);
+    const response = await request(app)
+        .get("/api/patients")
+        .expect(401);
 
-  assert.equal(
-    response.body.error.code,
-    "UNAUTHENTICATED"
-  );
+    assert.equal(
+        response.body.error.code,
+        "UNAUTHENTICATED"
+    );
 });
 
 // TEST 18 - Token inválido
 test("Auth: token inválido devuelve 401", async () => {
-  const response = await request(app)
-    .get("/api/patients")
-    .set("Authorization", "Bearer token.invalido.aqui")
-    .expect(401);
+    const response = await request(app)
+        .get("/api/patients")
+        .set("Authorization", "Bearer token.invalido.aqui")
+        .expect(401);
 
-  assert.equal(
-    response.body.error.code,
-    "INVALID_TOKEN"
-  );
+    assert.equal(
+        response.body.error.code,
+        "INVALID_TOKEN"
+    );
 });
 
 // TEST 19 - Token expirado
 test("Auth: token expirado devuelve 401", async () => {
-  const expiredToken = jwt.sign(
-    { role: "ADMIN" },
-    process.env.JWT_SECRET,
-    {
-      algorithm: "HS256",
-      subject: String(adminId),
-      issuer: "hospital-api",
-      audience: "hospital-clients",
-      expiresIn: -10,
-    }
-  );
+    const expiredToken = jwt.sign(
+        { role: "ADMIN" },
+        process.env.JWT_SECRET,
+        {
+            algorithm: "HS256",
+            subject: String(adminId),
+            issuer: "hospital-api",
+            audience: "hospital-clients",
+            expiresIn: -10,
+        }
+    );
 
-  const response = await request(app)
-    .get("/api/patients")
-    .set("Authorization", `Bearer ${expiredToken}`)
-    .expect(401);
+    const response = await request(app)
+        .get("/api/patients")
+        .set("Authorization", `Bearer ${expiredToken}`)
+        .expect(401);
 
-  assert.equal(
-    response.body.error.code,
-    "INVALID_TOKEN"
-  );
+    assert.equal(
+        response.body.error.code,
+        "INVALID_TOKEN"
+    );
 });
 
 // TEST 20 - Autorización por roles
 test("Auth: RECEPTIONIST puede consultar pero no eliminar", async () => {
-  // El rol RECEPTIONIST puede consultar pacientes
-  await request(app)
-    .get("/api/patients")
-    .set(
-      "Authorization",
-      `Bearer ${receptionistToken}`
-    )
-    .expect(200);
+    // El rol RECEPTIONIST puede consultar pacientes
+    await request(app)
+        .get("/api/patients")
+        .set(
+            "Authorization",
+            `Bearer ${receptionistToken}`
+        )
+        .expect(200);
 
-  // Pero no puede eliminar pacientes
-  const response = await request(app)
-    .delete("/api/patients/999999")
-    .set(
-      "Authorization",
-      `Bearer ${receptionistToken}`
-    )
-    .expect(403);
+    // Pero no puede eliminar pacientes
+    const response = await request(app)
+        .delete("/api/patients/999999")
+        .set(
+            "Authorization",
+            `Bearer ${receptionistToken}`
+        )
+        .expect(403);
 
-  assert.equal(
-    response.body.error.code,
-    "FORBIDDEN"
-  );
+    assert.equal(
+        response.body.error.code,
+        "FORBIDDEN"
+    );
 
-  // ADMIN sí puede acceder a la operación.
-  // El paciente no existe, por eso responde 404.
-  await request(app)
-    .delete("/api/patients/999999")
-    .set("Authorization", `Bearer ${adminToken}`)
-    .expect(404);
+    // ADMIN sí puede acceder a la operación.
+    // El paciente no existe, por eso responde 404.
+    await request(app)
+        .delete("/api/patients/999999")
+        .set("Authorization", `Bearer ${adminToken}`)
+        .expect(404);
 });
 
 
 test("Auth: DOCTOR no puede eliminar pacientes", async () => {
-  // Puede consultar pacientes
-  await request(app)
-    .get("/api/patients")
-    .set("Authorization", `Bearer ${doctorToken}`)
-    .expect(200);
+    // Puede consultar pacientes
+    await request(app)
+        .get("/api/patients")
+        .set("Authorization", `Bearer ${doctorToken}`)
+        .expect(200);
 
-  // No puede eliminarlos
-  const response = await request(app)
-    .delete("/api/patients/999999")
-    .set("Authorization", `Bearer ${doctorToken}`)
-    .expect(403);
+    // No puede eliminarlos
+    const response = await request(app)
+        .delete("/api/patients/999999")
+        .set("Authorization", `Bearer ${doctorToken}`)
+        .expect(403);
 
-  assert.equal(response.body.error.code, "FORBIDDEN");
+    assert.equal(response.body.error.code, "FORBIDDEN");
 });
 
 test("Auth: usuario inactivo no puede autenticarse", async () => {
-  const password = "InactiveTest2026!";
+    const password = "InactiveTest2026!";
 
-  const inactiveUser = await User.create({
-    name: "Inactive Test",
-    email: "inactive@test.local",
-    password: await bcrypt.hash(password, 12),
-    role: "RECEPTIONIST",
-    isActive: false,
-  });
+    const inactiveUser = await User.create({
+        name: "Inactive Test",
+        email: "inactive@test.local",
+        password: await bcrypt.hash(password, 12),
+        role: "RECEPTIONIST",
+        isActive: false,
+    });
 
-  // El login debe rechazarse
-  const loginResponse = await request(app)
-    .post("/api/auth/login")
-    .send({
-      email: inactiveUser.email,
-      password,
-    })
-    .expect(401);
+    // El login debe rechazarse
+    const loginResponse = await request(app)
+        .post("/api/auth/login")
+        .send({
+            email: inactiveUser.email,
+            password,
+        })
+        .expect(401);
 
-  assert.equal(
-    loginResponse.body.error.code,
-    "INVALID_CREDENTIALS"
-  );
+    assert.equal(
+        loginResponse.body.error.code,
+        "INVALID_CREDENTIALS"
+    );
 
-  // Incluso con un JWT válido, no puede acceder
-  const token = issueAccessToken(inactiveUser);
+    // Incluso con un JWT válido, no puede acceder
+    const token = issueAccessToken(inactiveUser);
 
-  const meResponse = await request(app)
-    .get("/api/auth/me")
-    .set("Authorization", `Bearer ${token}`)
-    .expect(401);
+    const meResponse = await request(app)
+        .get("/api/auth/me")
+        .set("Authorization", `Bearer ${token}`)
+        .expect(401);
 
-  assert.equal(
-    meResponse.body.error.code,
-    "UNAUTHENTICATED"
-  );
+    assert.equal(
+        meResponse.body.error.code,
+        "UNAUTHENTICATED"
+    );
 });
 
 test("Auth: x-user-role no permite saltarse JWT", async () => {
+    const response = await request(app)
+        .patch("/api/users/999999/role")
+        .set("x-user-role", "ADMIN")
+        .send({ role: "ADMIN" })
+        .expect(401);
+
+    assert.equal(
+        response.body.error.code,
+        "UNAUTHENTICATED"
+    );
+});
+
+test("Auth: credenciales incorrectas devuelven 401 uniforme", async () => {
+    // Contraseña incorrecta
+    const wrongPassword = await request(app)
+        .post("/api/auth/login")
+        .send({
+            email: "admin@test.local",
+            password: "IncorrectPassword2026!",
+        })
+        .expect(401);
+
+    // Email inexistente
+    const unknownEmail = await request(app)
+        .post("/api/auth/login")
+        .send({
+            email: "unknown@test.local",
+            password: "IncorrectPassword2026!",
+        })
+        .expect(401);
+
+    assert.equal(
+        wrongPassword.body.error.code,
+        "INVALID_CREDENTIALS"
+    );
+
+    assert.equal(
+        unknownEmail.body.error.code,
+        "INVALID_CREDENTIALS"
+    );
+
+    // No debe revelar si falló el email o la contraseña
+    assert.deepEqual(
+        wrongPassword.body.error,
+        unknownEmail.body.error
+    );
+});
+
+
+test("Refresh: login genera y persiste Refresh Token", async () => {
+    const { user, password } =
+        await createRefreshTestUser("refresh-login@test.local");
+
+    const agent = request.agent(app);
+
+    const response = await agent
+        .post("/api/auth/login")
+        .send({
+            email: user.email,
+            password,
+        })
+        .expect(200);
+
+    assert.ok(response.body.accessToken);
+    assert.equal(response.body.tokenType, "Bearer");
+    assert.equal(response.body.expiresIn, 900);
+
+    const cookies = response.headers["set-cookie"];
+
+    assert.ok(cookies);
+
+    const cookie = cookies.find((value) =>
+        value.startsWith(`${REFRESH_COOKIE_NAME}=`)
+    );
+
+    assert.ok(cookie);
+    assert.match(cookie, /HttpOnly/i);
+    assert.match(cookie, /SameSite=Strict/i);
+
+    const rawToken = cookie.match(
+        /^refreshToken=([^;]+)/
+    )?.[1];
+
+    assert.ok(rawToken);
+
+    const tokenHash = hashRefreshToken(rawToken);
+
+    const storedToken = await RefreshToken.findOne({
+        where: {
+            userId: user.id,
+            tokenHash,
+        },
+    });
+
+    assert.ok(storedToken);
+
+    assert.equal(storedToken.tokenHash.length, 64);
+    assert.notEqual(storedToken.tokenHash, rawToken);
+    assert.equal(storedToken.revokedAt, null);
+
+    const expiration =
+        new Date(storedToken.expiresAt).getTime();
+
+    assert.ok(
+        expiration > Date.now() + 6 * 24 * 60 * 60 * 1000
+    );
+});
+
+
+test("Refresh: rota el token anterior y genera uno nuevo", async () => {
+    const { user, password } =
+        await createRefreshTestUser("refresh-rotation@test.local");
+
+    const agent = request.agent(app);
+
+    // Login
+    const login = await agent
+        .post("/api/auth/login")
+        .send({
+            email: user.email,
+            password,
+        })
+        .expect(200);
+
+    const loginCookie = login.headers["set-cookie"]
+        .find((value) => value.startsWith("refreshToken="));
+
+    const oldRawToken = loginCookie.match(
+        /^refreshToken=([^;]+)/
+    )[1];
+
+    const oldHash = hashRefreshToken(oldRawToken);
+
+    const oldRecord = await RefreshToken.findOne({
+        where: { tokenHash: oldHash },
+    });
+
+    assert.ok(oldRecord);
+
+    // Renovar
+    const refreshed = await agent
+        .post("/api/auth/refresh")
+        .expect(200);
+
+    assert.ok(refreshed.body.accessToken);
+    assert.equal(refreshed.body.tokenType, "Bearer");
+    assert.equal(refreshed.body.expiresIn, 900);
+
+    // El anterior debe estar revocado
+    await oldRecord.reload();
+
+    assert.ok(oldRecord.revokedAt);
+
+    // Comprobar la nueva cookie
+    const newCookie = refreshed.headers["set-cookie"]
+        .find((value) => value.startsWith("refreshToken="));
+
+    assert.ok(newCookie);
+
+    const newRawToken = newCookie.match(
+        /^refreshToken=([^;]+)/
+    )[1];
+
+    const newHash = hashRefreshToken(newRawToken);
+
+    assert.notEqual(oldHash, newHash);
+
+    const newRecord = await RefreshToken.findOne({
+        where: {
+            userId: user.id,
+            tokenHash: newHash,
+        },
+    });
+
+    assert.ok(newRecord);
+    assert.equal(newRecord.revokedAt, null);
+
+    // El nuevo Access Token debe funcionar
+    await request(app)
+        .get("/api/auth/me")
+        .set(
+            "Authorization",
+            `Bearer ${refreshed.body.accessToken}`
+        )
+        .expect(200);
+});
+
+
+test("Refresh: logout revoca el token y limpia la cookie", async () => {
+    const { user, password } =
+        await createRefreshTestUser("refresh-logout@test.local");
+
+    const agent = request.agent(app);
+
+    // Login
+    const login = await agent
+        .post("/api/auth/login")
+        .send({
+            email: user.email,
+            password,
+        })
+        .expect(200);
+
+    const cookie = login.headers["set-cookie"]
+        .find((value) => value.startsWith("refreshToken="));
+
+    const rawToken = cookie.match(
+        /^refreshToken=([^;]+)/
+    )[1];
+
+    const tokenHash = hashRefreshToken(rawToken);
+
+    const storedToken = await RefreshToken.findOne({
+        where: { tokenHash },
+    });
+
+    assert.ok(storedToken);
+
+    // Logout
+    const logout = await agent
+        .post("/api/auth/logout")
+        .expect(204);
+
+    // Verificar limpieza de cookie
+    const clearedCookie = logout.headers["set-cookie"]
+        ?.find((value) => value.startsWith("refreshToken="));
+
+    assert.ok(clearedCookie);
+    assert.match(clearedCookie, /HttpOnly/i);
+
+    // Verificar revocación
+    await storedToken.reload();
+
+    assert.ok(storedToken.revokedAt);
+
+    // Intentar utilizar nuevamente el token revocado
+    const reuse = await request(app)
+        .post("/api/auth/refresh")
+        .set("Cookie", `refreshToken=${rawToken}`)
+        .expect(401);
+
+    assert.equal(
+        reuse.body.error.code,
+        "INVALID_REFRESH_TOKEN"
+    );
+});
+
+
+test("Refresh: reutilización revoca todas las sesiones activas", async () => {
+    const { user, password } =
+        await createRefreshTestUser("refresh-reuse@test.local");
+
+    const agentA = request.agent(app);
+    const agentB = request.agent(app);
+
+    // Crear sesión A
+    const loginA = await agentA
+        .post("/api/auth/login")
+        .send({
+            email: user.email,
+            password,
+        })
+        .expect(200);
+
+    const cookieA = loginA.headers["set-cookie"]
+        .find((value) => value.startsWith("refreshToken="));
+
+    const rawTokenA = cookieA.match(
+        /^refreshToken=([^;]+)/
+    )[1];
+
+    // Crear sesión B
+    const loginB = await agentB
+        .post("/api/auth/login")
+        .send({
+            email: user.email,
+            password,
+        })
+        .expect(200);
+
+    const cookieB = loginB.headers["set-cookie"]
+        .find((value) => value.startsWith("refreshToken="));
+
+    const rawTokenB = cookieB.match(
+        /^refreshToken=([^;]+)/
+    )[1];
+
+    // Renovar sesión A: A pasa a A2
+    await agentA
+        .post("/api/auth/refresh")
+        .expect(200);
+
+    // Reutilizar el token A original, que ya está revocado
+    const reuse = await request(app)
+        .post("/api/auth/refresh")
+        .set("Cookie", `refreshToken=${rawTokenA}`)
+        .expect(401);
+
+    assert.equal(
+        reuse.body.error.code,
+        "INVALID_REFRESH_TOKEN"
+    );
+
+    // Comprobar que todas las sesiones activas quedaron revocadas
+    const activeSessions = await RefreshToken.findAll({
+        where: {
+            userId: user.id,
+            revokedAt: null,
+        },
+    });
+
+    assert.equal(activeSessions.length, 0);
+
+    // El token B tampoco debe poder renovarse
+    await request(app)
+        .post("/api/auth/refresh")
+        .set("Cookie", `refreshToken=${rawTokenB}`)
+        .expect(401);
+
+    // La nueva sesión A2 tampoco debe poder renovarse
+    const cookieA2 = await RefreshToken.findOne({
+        where: {
+            userId: user.id,
+            revokedAt: null,
+        },
+    });
+
+    assert.equal(cookieA2, null);
+});
+
+
+
+test("Refresh: token vencido devuelve 401", async () => {
+  const { user } =
+    await createRefreshTestUser("refresh-expired@test.local");
+
+  const expiredToken = generateRefreshToken();
+
+  const expiredDate = new Date(Date.now() - 1000);
+
+  await RefreshToken.create({
+    userId: user.id,
+    tokenHash: expiredToken.tokenHash,
+    expiresAt: expiredDate,
+    revokedAt: null,
+  });
+
   const response = await request(app)
-    .patch("/api/users/999999/role")
-    .set("x-user-role", "ADMIN")
-    .send({ role: "ADMIN" })
+    .post("/api/auth/refresh")
+    .set(
+      "Cookie",
+      `refreshToken=${expiredToken.token}`
+    )
     .expect(401);
 
   assert.equal(
     response.body.error.code,
-    "UNAUTHENTICATED"
+    "INVALID_REFRESH_TOKEN"
   );
+
+  const storedToken = await RefreshToken.findOne({
+    where: {
+      tokenHash: expiredToken.tokenHash,
+    },
+  });
+
+  assert.ok(storedToken.revokedAt);
 });
 
-test("Auth: credenciales incorrectas devuelven 401 uniforme", async () => {
-  // Contraseña incorrecta
-  const wrongPassword = await request(app)
-    .post("/api/auth/login")
-    .send({
-      email: "admin@test.local",
-      password: "IncorrectPassword2026!",
-    })
-    .expect(401);
-
-  // Email inexistente
-  const unknownEmail = await request(app)
-    .post("/api/auth/login")
-    .send({
-      email: "unknown@test.local",
-      password: "IncorrectPassword2026!",
-    })
-    .expect(401);
-
-  assert.equal(
-    wrongPassword.body.error.code,
-    "INVALID_CREDENTIALS"
-  );
-
-  assert.equal(
-    unknownEmail.body.error.code,
-    "INVALID_CREDENTIALS"
-  );
-
-  // No debe revelar si falló el email o la contraseña
-  assert.deepEqual(
-    wrongPassword.body.error,
-    unknownEmail.body.error
-  );
-});
 
 
 

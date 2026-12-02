@@ -1284,6 +1284,11 @@ paths:
       responses:
         "200":
           description: Autenticación exitosa
+          headers:
+            Set-Cookie:
+              description: Cookie HttpOnly con el Refresh Token
+              schema:
+                type: string
           content:
             application/json:
               schema:
@@ -1389,6 +1394,54 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/UserNotFound'
+  
+  /api/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Renovar Access Token
+      operationId: refreshAccessToken
+      description: >
+        Utiliza la cookie HttpOnly refreshToken para
+        renovar el Access Token y rotar el Refresh Token.
+      security:
+        - refreshCookie: []
+      responses:
+        "200":
+          description: Tokens renovados correctamente
+          headers:
+            Set-Cookie:
+              description: Nueva cookie Refresh Token
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AccessTokenResponse"
+        "401":
+          description: Refresh Token inválido, expirado o revocado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+  /api/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Cerrar sesión
+      operationId: logout
+      description: >
+        Revoca el Refresh Token actual y elimina
+        la cookie del cliente.
+      security:
+        - refreshCookie: []
+      responses:
+        "204":
+          description: Sesión cerrada correctamente
+        "401":
+          description: No se pudo renovar la sesión con el token presentado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 components:
   parameters:
     Id:
@@ -1408,7 +1461,13 @@ components:
       bearerFormat: JWT
       description: >
         Ingresar el accessToken obtenido desde
-        POST /api/auth/login.        
+        POST /api/auth/login.  
+    refreshCookie:
+      type: apiKey
+      in: cookie
+      name: refreshtoken
+      description: >
+        Refresh Token almacenado en una cookie HttpOnly.     
   schemas:
     AccessTokenResponse:
       type: object
@@ -2246,3 +2305,4 @@ components:
                 error:
                   code: INVALID_CREDENTIALS
                   message: Invalid credentials
+    

@@ -2,6 +2,7 @@ import express from "express";
 import cors from "cors";
 import swaggerUiDist from "swagger-ui-dist";
 import helmet from "helmet";
+import cookieParser from "cookie-parser";
 import { loginLimiter } from "./middlewares/login-rate-limit.middleware.js"
 import { fileURLToPath } from "node:url";
 import { authenticate, authorize } from "./middlewares/auth.middleware.js";
@@ -38,8 +39,9 @@ export function createApp() {
     .map((origin) => origin.trim())
     .filter(Boolean);
 
-  app.use(cors({ origin: corsOrigins }));
+  app.use(cors({ origin: corsOrigins, credentials: true, }));
   app.use(express.json({ limit: "100kb" }));
+  app.use(cookieParser());
 
   app.get("/api/health", async (req, res) => {
     res.json({ status: "ok" });
