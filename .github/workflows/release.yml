@@ -1,0 +1,223 @@
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    name: CI de la versión
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
+  validate:
+    name: Validar tag y rama main
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+
+    steps:
+      - name: Descargar historial completo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validar SemVer y commit
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          node <<'NODE'
+          const tag = process.env.GITHUB_REF_NAME;
+
+          const semver =
+            /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
+
+          if (!semver.test(tag)) {
+            console.error(`Invalid SemVer tag: ${tag}`);
+            process.exit(1);
+          }
+          NODE
+
+          git fetch origin main
+
+          if ! git merge-base --is-ancestor \
+            "$GITHUB_SHA" origin/main; then
+            echo "::error::El tag no pertenece a main"
+            exit 1
+          fi
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+  publish:
+    name: Publicar imagen y GitHub Release
+    needs: [tests, validate]
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+      packages: write
+
+    env:
+      IMAGE: ghcr.io/${{ github.repository }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      SHORT_SHA: ${{ needs.validate.outputs.short_sha }}
+
+    steps:
+      - name: Descargar repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Autenticarse en GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Comprobar si la versión ya existe
+        id: existing
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE_TAG="${IMAGE}:${VERSION}"
+
+          if docker pull --platform linux/amd64 \
+            "$IMAGE_TAG" 2>/tmp/ghcr-error.txt; then
+
+            REMOTE_SHA="$(docker image inspect \
+              --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
+              "$IMAGE_TAG")"
+
+            if [ "$REMOTE_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::La versión ya existe desde otro commit"
+              exit 1
+            fi
+
+            DIGEST="$(docker buildx imagetools inspect \
+              "$IMAGE_TAG" \
+              --format '{{json .Manifest}}' \
+              | jq -r '.digest // empty')"
+
+            if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::No se pudo recuperar el digest existente"
+              exit 1
+            fi
+
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+          else
+            if grep -Eiq \
+              'manifest unknown|not found|name unknown|404|does not exist' \
+              /tmp/ghcr-error.txt; then
+
+              echo "exists=false" >> "$GITHUB_OUTPUT"
+
+            else
+              cat /tmp/ghcr-error.txt
+              echo "::error::No se pudo consultar GHCR"
+              exit 1
+            fi
+          fi
+
+      - name: Build once y publicar en GHCR
+        id: push
+        if: steps.existing.outputs.exists != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          provenance: false
+
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:sha-${{ env.SHORT_SHA }}
+
+          build-args: |
+            APP_VERSION=${{ env.VERSION }}
+            GIT_SHA=${{ github.sha }}
+
+      - name: Obtener digest definitivo
+        id: artifact
+        shell: bash
+        env:
+          EXISTING_DIGEST: ${{ steps.existing.outputs.digest }}
+          BUILT_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          DIGEST="${EXISTING_DIGEST:-$BUILT_DIGEST}"
+
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Digest inválido"
+            exit 1
+          fi
+
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "## Artefacto publicado"
+            echo ""
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Versión | $VERSION |"
+            echo "| Commit | $GITHUB_SHA |"
+            echo "| Imagen | $IMAGE |"
+            echo "| Digest | $DIGEST |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Crear GitHub Release como prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DIGEST: ${{ steps.artifact.outputs.digest }}
+        run: |
+          set -euo pipefail
+
+          TAG="$GITHUB_REF_NAME"
+
+          BODY="$(printf \
+            'Imagen: `%s@%s`\nVersión: `%s`\nCommit: `%s`\n' \
+            "$IMAGE" "$DIGEST" "$VERSION" "$GITHUB_SHA")"
+
+          if gh release view "$TAG" \
+            --json body --jq '.body' \
+            > /tmp/release-body.txt 2>/dev/null; then
+
+            if grep -Fq "$IMAGE@$DIGEST" \
+              /tmp/release-body.txt; then
+              echo "Release ya existe con el mismo digest"
+            else
+              echo "::error::El release existente tiene otro digest"
+              exit 1
+            fi
+
+          else
+            gh release create "$TAG" \
+              --verify-tag \
+              --prerelease \
+              --title "Hospital API $TAG" \
+              --notes "$BODY"
+          fi

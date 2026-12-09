@@ -44,7 +44,10 @@ export function createApp() {
   app.use(cookieParser());
 
   app.get("/api/health", async (req, res) => {
-    res.json({ status: "ok" });
+    res.status(200).json({
+      status: "ok",
+      version: process.env.APP_VERSION ?? "dev",
+    });
   });
 
   const openApiPath = fileURLToPath(
