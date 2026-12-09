@@ -115,6 +115,10 @@ test("GET /api/health responde 200", async () => {
         .expect(200);
 
     assert.equal(response.body.status, "ok");
+    assert.equal(
+        response.body.version,
+        process.env.APP_VERSION ?? "dev"
+    );
 });
 
 // TEST 2 - Regresión de Users
@@ -1298,40 +1302,40 @@ test("Refresh: reutilización revoca todas las sesiones activas", async () => {
 
 
 test("Refresh: token vencido devuelve 401", async () => {
-  const { user } =
-    await createRefreshTestUser("refresh-expired@test.local");
+    const { user } =
+        await createRefreshTestUser("refresh-expired@test.local");
 
-  const expiredToken = generateRefreshToken();
+    const expiredToken = generateRefreshToken();
 
-  const expiredDate = new Date(Date.now() - 1000);
+    const expiredDate = new Date(Date.now() - 1000);
 
-  await RefreshToken.create({
-    userId: user.id,
-    tokenHash: expiredToken.tokenHash,
-    expiresAt: expiredDate,
-    revokedAt: null,
-  });
+    await RefreshToken.create({
+        userId: user.id,
+        tokenHash: expiredToken.tokenHash,
+        expiresAt: expiredDate,
+        revokedAt: null,
+    });
 
-  const response = await request(app)
-    .post("/api/auth/refresh")
-    .set(
-      "Cookie",
-      `refreshToken=${expiredToken.token}`
-    )
-    .expect(401);
+    const response = await request(app)
+        .post("/api/auth/refresh")
+        .set(
+            "Cookie",
+            `refreshToken=${expiredToken.token}`
+        )
+        .expect(401);
 
-  assert.equal(
-    response.body.error.code,
-    "INVALID_REFRESH_TOKEN"
-  );
+    assert.equal(
+        response.body.error.code,
+        "INVALID_REFRESH_TOKEN"
+    );
 
-  const storedToken = await RefreshToken.findOne({
-    where: {
-      tokenHash: expiredToken.tokenHash,
-    },
-  });
+    const storedToken = await RefreshToken.findOne({
+        where: {
+            tokenHash: expiredToken.tokenHash,
+        },
+    });
 
-  assert.ok(storedToken.revokedAt);
+    assert.ok(storedToken.revokedAt);
 });
 
 
