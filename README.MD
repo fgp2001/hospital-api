@@ -1,1362 +1,327 @@
-# Hospital API — Tarea 013
+# Hospital API
 
-API REST de usuarios desarrollada con **Node.js, Express 5, PostgreSQL 16.15 y Sequelize 6**, como parte de la Clase 7 de Node.js (Kopius — The Academy).
+API REST hospitalaria desarrollada como proyecto educativo de **Kopius — The Academy**. Incluye autenticación JWT, Refresh Tokens con rotación y revocación, autorización por roles, recursos hospitalarios y un pipeline de CI/CD con despliegue controlado en Railway.
 
-Incluye el CRUD de usuarios de la **Tarea 013** y la ampliación propuesta en el **Desafío 7.6: contraseñas y roles**.
+**Estado del proyecto (diciembre de 2026):** versión **v1.0.1** desplegada en producción; pruebas de login, `/api/auth/me`, renovación, logout y rechazo del Refresh Token después del logout completadas. El proyecto es educativo: no implica certificación ni preparación para procesar datos médicos reales.
 
-> **Alcance:** aunque el repositorio se llama `hospital-api`, por ahora trabaja con usuarios. No incluye todavía pacientes, turnos ni hospitales.
->
-> **Uso educativo:** la autorización por el header `x-user-role` es una **simulación insegura** exigida por la práctica. No es apta para producción ni debe exponerse públicamente con datos reales.
+- **API productiva:** https://api-production-08859644.up.railway.app
+- **Health:** https://api-production-08859644.up.railway.app/api/health
+- **Swagger UI:** https://api-production-08859644.up.railway.app/docs
+- **Contrato OpenAPI:** [`docs/openapi.yaml`](docs/openapi.yaml)
+- **Repositorio:** https://github.com/fgp2001/hospital-api
+
+> La URL productiva ejecuta el código de la **última versión promovida**. Los cambios posteriores en `main` (como esta documentación) no aparecen en Railway hasta que se publica y promueve un nuevo release.
 
 ## Tecnologías
 
-- **Node.js 24 / Express 5:** servidor HTTP y rutas REST.
-- **PostgreSQL 16.15 / Docker Compose:** base relacional y persistencia local.
-- **Sequelize 6 / pg / pg-hstore:** ORM y conexión a PostgreSQL.
-- **Yup:** validación, normalización y DTOs de entrada y salida.
-- **bcrypt:** hash y verificación de contraseñas.
-- **dotenv / cors:** variables de entorno y configuración CORS.
-- **pgAdmin 4 (opcional):** cliente gráfico de PostgreSQL.
-- **REST Client de VS Code (opcional):** ejecución de peticiones HTTP desde `api.http`.
+| Capa | Tecnología |
+| --- | --- |
+| Backend | Node.js 24, Express 5 (ES Modules) |
+| Base de datos | PostgreSQL 16, Sequelize 6 |
+| Autenticación | JWT HS256, bcrypt, Refresh Token aleatorio y SHA-256 |
+| Seguridad HTTP | Helmet, CORS, cookies HttpOnly, express-rate-limit, Yup |
+| Desarrollo local | Docker Compose, PowerShell, pgAdmin opcional |
+| Tests | Node Test Runner (`node:test`), Supertest, PostgreSQL aislado |
+| Documentación API | OpenAPI y Swagger UI |
+| CI/CD | GitHub Actions, Docker Buildx, GitHub Container Registry (GHCR), Railway |
 
-## Requisitos
+## Funcionalidades y endpoints
 
-- Node.js (recomendado: **24**, versión usada durante la práctica) y npm.
-- Docker Desktop en ejecución.
-- pgAdmin 4 u otro cliente PostgreSQL, o acceso a `psql` mediante Docker.
+| Recurso | Endpoints principales | Acceso |
+| --- | --- | --- |
+| Salud | `GET /api/health` | Público |
+| Autenticación | `POST /api/auth/login`, `POST /api/auth/refresh`, `POST /api/auth/logout` | Público; renovación mediante cookie |
+| Perfil | `GET /api/auth/me` | JWT Bearer |
+| Usuarios | `GET /api/users`, `GET /api/users/search`, `GET /api/users/:id`, `POST /api/users`, `PATCH /api/users/:id`, `PATCH /api/users/:id/role`, `DELETE /api/users/:id` | ADMIN |
+| Pacientes | CRUD y `GET /api/patients/search` | JWT + permisos por método |
+| Médicos | CRUD y `GET /api/doctors/search` | JWT + permisos por método |
+| Enfermeros | CRUD y `GET /api/nurses/search` | JWT + permisos por método |
+| Especialidades | `GET /api/specialties`, `GET /api/specialties/:id` | JWT + rol autorizado |
+| Turnos | CRUD de `/api/appointments` y `GET /api/appointments/search` | JWT + permisos por método |
 
-## Instalación desde cero
+**Roles:** `ADMIN`, `DOCTOR` y `RECEPTIONIST`. Los permisos se calculan a partir de la identidad autenticada en la base de datos; **no** se utiliza el antiguo header `x-user-role`. Para los permisos detallados por operación, consultar `src/app.js` y el contrato OpenAPI.
 
-### 1. Clonar e instalar
+Los appointments relacionan pacientes y médicos; las especialidades se asocian a médicos. Las restricciones de claves foráneas evitan eliminar ciertos registros con citas asociadas.
 
-```powershell
-git clone https://github.com/TU_USUARIO/hospital-api.git
-cd hospital-api
-npm install
-```
+## Instalación local (Windows / PowerShell)
 
-Reemplazá `TU_USUARIO` por el nombre de usuario real de GitHub. Si ya tenés el proyecto en tu computadora, no necesitás clonarlo nuevamente.
+### 1. Instalar dependencias y configurar variables
 
-Si estás actualizando un proyecto de la Tarea 013 que todavía no tiene bcrypt:
+Requisitos: Node.js **24**, npm y Docker Desktop con Compose.
 
-```powershell
-npm install bcrypt
-```
+~~~powershell
+ git clone https://github.com/fgp2001/hospital-api.git
+ cd hospital-api
+ npm ci
+ Copy-Item .env.example .env
+~~~
 
-### 2. Crear el `.env`
+Completá `.env` con **tus propios valores de desarrollo**, sin publicarlos:
 
-```powershell
-Copy-Item .env.example .env
-```
-
-Ejemplo de configuración local:
-
-```dotenv
+~~~dotenv
+NODE_ENV=development
 PORT=3000
 CORS_ORIGIN=http://localhost:5173
-
 DB_HOST=127.0.0.1
 DB_PORT=5433
 DB_NAME=nodepgdb
 DB_USER=postgres
-DB_PASSWORD=CAMBIAR_POR_TU_PASSWORD_LOCAL
+DB_PASSWORD=CAMBIAR_CONTRASENA_LOCAL
 DB_LOGGING=false
-```
+JWT_SECRET=CAMBIAR_SECRETO_ALEATORIO
+~~~
 
-- `DB_PASSWORD` debe coincidir con la contraseña configurada **dentro de PostgreSQL**, no solo con una nueva contraseña escrita en el `.env`.
-- `.env` contiene secretos: **no subirlo a Git**. El `.env.example` sí se versiona, con una contraseña ficticia.
-- Se utiliza **5433 en Windows** porque ya había otra instancia local de PostgreSQL utilizando `5432`.
+Generá un secreto distinto para cada entorno:
 
-### 3. Levantar PostgreSQL
+~~~powershell
+node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"
+~~~
 
-Desde la raíz del proyecto:
+`JWT_SECRET` debe tener al menos **32 bytes**. No subir `.env`, `.env.test`, contraseñas, hashes ni tokens al repositorio.
 
-```powershell
+### 2. Iniciar PostgreSQL y preparar tablas
+
+~~~powershell
 docker compose up -d --wait
-docker compose ps
-```
-
-Configuración relevante de `docker-compose.yaml`:
-
-```yaml
-services:
-  db:
-    image: postgres:16.15
-    container_name: nodepgdb
-    environment:
-      POSTGRES_PASSWORD: ${DB_PASSWORD}
-      POSTGRES_DB: ${DB_NAME}
-    ports:
-      - "5433:5432"
-    volumes:
-      - ./postgres:/var/lib/postgresql/data
-```
-
-| Servicio | Puerto |
-| --- | --- |
-| PostgreSQL visto desde Windows / pgAdmin / Node.js | `5433` |
-| PostgreSQL dentro del contenedor | `5432` |
-| API Express | `3000` |
-
-El directorio `postgres/` almacena los datos. `docker compose down` detiene y elimina el contenedor, **sin borrar esa carpeta**.
-
-### 4. Preparar la base de datos
-
-En pgAdmin, registrá el servidor con **host `127.0.0.1`**, puerto **`5433`**, usuario **`postgres`**, la contraseña de PostgreSQL y base **`nodepgdb`**. Abrí el **Query Tool** de `nodepgdb`.
-
-**Para una instalación nueva (tabla todavía inexistente)**, ejecutá este SQL **una sola vez**:
-
-```sql
-CREATE TYPE user_role AS ENUM ('ROLE_USER', 'ROLE_ADMIN');
-
-CREATE TABLE users (
-  id INTEGER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
-  name VARCHAR(120) NOT NULL,
-  email VARCHAR(255) NOT NULL UNIQUE,
-  password VARCHAR(255) NOT NULL,
-  role user_role NOT NULL DEFAULT 'ROLE_USER',
-  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-```
-
-La columna `password` guarda **un hash de bcrypt**, nunca la contraseña en texto plano. El valor inicial del rol es `ROLE_USER`.
-
-**Si ya tenías la tabla de la Tarea 013 sin `password` ni `role`**, no ejecutes el `CREATE TABLE` anterior: seguí el apartado siguiente.
-
-### 5. Actualizar una tabla existente de la Tarea 013
-
-> **Cuidado: este procedimiento elimina los usuarios existentes.** Es apropiado únicamente si son registros de prueba que podés descartar. No lo ejecutes con datos que necesites conservar. Para conservarlos, hace falta una migración que genere hashes válidos antes de agregar `NOT NULL`.
-
-Conectado a `nodepgdb` en pgAdmin, y **solo si todavía no agregaste estas columnas y el tipo**, ejecutá:
-
-```sql
-TRUNCATE TABLE users RESTART IDENTITY;
-
-ALTER TABLE users
-  ADD COLUMN password VARCHAR(255) NOT NULL;
-
-CREATE TYPE user_role AS ENUM ('ROLE_USER', 'ROLE_ADMIN');
-
-ALTER TABLE users
-  ADD COLUMN role user_role NOT NULL DEFAULT 'ROLE_USER';
-```
-
-No vuelvas a ejecutar este bloque una vez aplicado. A diferencia de la tarea original, **no insertes usuarios con SQL omitiendo `password`**: ahora es obligatorio. Crealos a través de `POST /api/users` para que bcrypt genere el hash.
-
-Verificación rápida:
-
-```sql
-SELECT column_name, data_type
-FROM information_schema.columns
-WHERE table_schema = 'public' AND table_name = 'users'
-ORDER BY ordinal_position;
-```
-
-Se esperan `id`, `name`, `email`, `created_at`, `updated_at`, `password` y `role`.
-
-### 6. Iniciar la API
-
-```powershell
-npm run dev
-```
-
-Salida esperada si la base está disponible:
-
-```text
-Database connection established → nodepgdb
-Server is running on http://localhost:3000
-```
-
-`npm run dev` usa `node --watch src/server.js`. Para ejecutar sin modo watch: `npm start`.
-
-Abrí [http://localhost:3000/api/health](http://localhost:3000/api/health); respuesta esperada:
-
-```json
-{ "status": "ok" }
-```
-
-## Endpoints
-
-**Base URL:** `http://localhost:3000`
-
-| Método | Ruta | Descripción | Éxito |
-| --- | --- | --- | --- |
-| GET | `/api/health` | Estado del servidor | 200 |
-| GET | `/api/users` | Listar usuarios por ID | 200 |
-| GET | `/api/users/search?keywords=ada` | Buscar por nombre o email sin distinguir mayúsculas | 200 |
-| GET | `/api/users/:id` | Obtener usuario por ID | 200 |
-| POST | `/api/users` | Crear usuario con contraseña hasheada | 201 + header `Location` |
-| PATCH | `/api/users/:id` | Actualizar nombre, email o contraseña | 200 |
-| DELETE | `/api/users/:id` | Eliminar usuario | 204, sin body |
-| POST | `/api/auth/login` | Verificar email y contraseña | 200 |
-| PATCH | `/api/users/:id/role` | Cambiar rol (header de demostración) | 200 |
-
-### Crear un usuario
-
-```http
-POST http://localhost:3000/api/users
-Content-Type: application/json
-
-{
-  "name": "Ada Lovelace",
-  "email": "ADA@Example.com",
-  "password": "ClaveDePrueba123!"
-}
-```
-
-Ejemplo de respuesta `201 Created` (el ID puede variar):
-
-```json
-{
-  "data": {
-    "id": 1,
-    "name": "Ada Lovelace",
-    "email": "ada@example.com",
-    "role": "ROLE_USER"
-  }
-}
-```
-
-Yup normaliza el email, valida los campos permitidos y exige una contraseña de al menos 8 caracteres. bcrypt genera el hash antes de guardar; **la contraseña y el hash nunca forman parte de la respuesta pública**. El DTO de creación no permite enviar `role`.
-
-### Login
-
-```http
-POST http://localhost:3000/api/auth/login
-Content-Type: application/json
-
-{
-  "email": "ada@example.com",
-  "password": "ClaveDePrueba123!"
-}
-```
-
-Respuesta esperada para credenciales correctas: `200 OK` y `data` con `id`, `name`, `email`, `role`. Para email inexistente o contraseña incorrecta, se devuelve **el mismo error**:
-
-```json
-{
-  "error": {
-    "code": "INVALID_CREDENTIALS",
-    "message": "Invalid credentials"
-  }
-}
-```
-
-Estado: **401 Unauthorized**. El login de este ejercicio **no emite JWT, cookie ni sesión**; solamente verifica las credenciales.
-
-### Actualizar contraseña
-
-```http
-PATCH http://localhost:3000/api/users/1
-Content-Type: application/json
-
-{
-  "password": "NuevaClave456!"
-}
-```
-
-El controller vuelve a ejecutar `bcrypt.hash` antes de guardar. La contraseña nueva debe permitir el login y la anterior debe fallar. **Este endpoint no verifica quién solicita el cambio:** es parte de la práctica, no un diseño seguro de producción.
-
-### Cambiar el rol de un usuario
-
-```http
-PATCH http://localhost:3000/api/users/1/role
-Content-Type: application/json
-x-user-role: ROLE_ADMIN
-
-{
-  "role": "ROLE_ADMIN"
-}
-```
-
-Valores posibles: `ROLE_USER`, `ROLE_ADMIN`. Si falta `x-user-role` o vale `ROLE_USER`, el middleware responde `403 FORBIDDEN`. Si el body contiene `"role": "ADMIN"`, Yup responde `400 VALIDATION_ERROR`.
-
-> **Advertencia de seguridad:** `x-user-role` es un encabezado **controlado por el cliente**, y cualquiera puede enviar `ROLE_ADMIN`. Es solo una simulación para aprender middleware de autorización. Una API real debe verificar la identidad y obtener el rol de una sesión o token validado por el servidor.
-
-## DTOs, validaciones y seguridad de datos
-
-- **`createUserDto`:** requiere `name`, `email`, `password`; rechaza claves desconocidas como `role` o `password_hash`.
-- **`updateUserDto`:** permite actualizar uno o más de `name`, `email`, `password`; rechaza el objeto vacío.
-- **`assignRoleDto`:** acepta solo los roles declarados en el ENUM.
-- **`loginDto`:** valida el email y la contraseña enviados al login.
-- **`toUserResponse`:** expone exclusivamente `id`, `name`, `email`, `role`.
-- **Sequelize / PostgreSQL:** aplican validaciones de modelo, `NOT NULL`, `UNIQUE` y el ENUM nativo `user_role`.
-- **bcrypt:** genera hashes con 12 rondas de salt en este desafío. No registrar contraseñas ni hashes en logs.
-
-> bcrypt limita la entrada efectiva a **72 bytes**. Si tu implementación usa la validación adicional de bytes, mantenela alineada con el DTO; para producción conviene revisar cuidadosamente la política de longitud y no modificar contraseñas silenciosamente.
-
-## Pruebas recomendadas
-
-Podés probar los endpoints mediante REST Client de VS Code (`api.http`), Postman o PowerShell. Los ejemplos siguientes son para REST Client; ejecutalos en orden sobre una base de prueba. Los IDs dependen de los registros que ya existan.
-
-```http
-@baseUrl = http://localhost:3000
-
-### Crear usuario — 201
-POST {{baseUrl}}/api/users
-Content-Type: application/json
-
-{"name":"Ada Lovelace","email":"ada@example.com","password":"ClaveDePrueba123!"}
-
-### Login correcto — 200
-POST {{baseUrl}}/api/auth/login
-Content-Type: application/json
-
-{"email":"ada@example.com","password":"ClaveDePrueba123!"}
-
-### Login incorrecto — 401
-POST {{baseUrl}}/api/auth/login
-Content-Type: application/json
-
-{"email":"ada@example.com","password":"Incorrecta123!"}
-
-### No permitir autoasignarse ADMIN — 400
-POST {{baseUrl}}/api/users
-Content-Type: application/json
-
-{"name":"Otro Usuario","email":"otro@example.com","password":"ClaveDePrueba123!","role":"ROLE_ADMIN"}
-
-### Rol sin header — 403 (reemplazar 1 por un ID existente)
-PATCH {{baseUrl}}/api/users/1/role
-Content-Type: application/json
-
-{"role":"ROLE_ADMIN"}
-
-### Rol con header simulado — 200
-PATCH {{baseUrl}}/api/users/1/role
-Content-Type: application/json
-x-user-role: ROLE_ADMIN
-
-{"role":"ROLE_ADMIN"}
-
-### Rol inválido — 400
-PATCH {{baseUrl}}/api/users/1/role
-Content-Type: application/json
-x-user-role: ROLE_ADMIN
-
-{"role":"SUPERADMIN"}
-```
-
-**Nota:** ejecutar dos veces el POST de Ada devolverá `409 EMAIL_TAKEN`. Para ejecutar de nuevo la prueba de creación, usá un email diferente o reiniciá **solamente los datos de prueba**.
-
-### Verificar hashes y roles en pgAdmin
-
-```sql
-SELECT id, email, password, role
-FROM users
-ORDER BY id;
-```
-
-La columna `password` debería contener un hash similar a `$2b$12$...`, **nunca el valor recibido por HTTP**. En las respuestas de la API, el campo `password` no debe aparecer.
-
-### Persistencia
-
-1. Creá un usuario por la API.
-2. Detené Node con `Ctrl + C` y reiniciá con `npm run dev`.
-3. Verificá `GET /api/users`: el usuario debe continuar allí.
-4. Detené Node, ejecutá `docker compose down` y luego `docker compose up -d --wait`.
-5. Volvé a iniciar Node y comprobá que los registros sigan existiendo.
-
-### Fail fast
-
-1. Detené Node y PostgreSQL (`docker compose down`).
-2. Ejecutá `npm run dev`: la aplicación debería **fallar al iniciar**, porque `sequelize.authenticate()` no puede conectar.
-3. Volvé a levantar PostgreSQL y reiniciá la API.
-
-## Manejo de errores
-
-| Situación | HTTP | Código |
-| --- | --- | --- |
-| Body o campos inválidos; PATCH vacío; rol inválido | 400 | `VALIDATION_ERROR` |
-| ID no numérico o no positivo | 400 | `INVALID_ID` |
-| JSON mal formado | 400 | `INVALID_JSON` |
-| Credenciales incorrectas | 401 | `INVALID_CREDENTIALS` |
-| Header de rol ausente o insuficiente | 403 | `FORBIDDEN` |
-| Usuario inexistente | 404 | `USER_NOT_FOUND` |
-| Ruta inexistente | 404 | `ROUTE_NOT_FOUND` |
-| Email duplicado | 409 | `EMAIL_TAKEN` |
-| Error inesperado | 500 | `INTERNAL_ERROR` o código correspondiente |
-
-## Estructura del proyecto
-
-```text
-hospital-api/
-├── .env.example
-├── .gitignore
-├── docker-compose.yaml
-├── package.json
-├── package-lock.json
-├── README.md
-├── api.http                       # Opcional: solicitudes REST Client
-└── src/
-    ├── app.js
-    ├── server.js
-    ├── config/
-    │   └── database.js
-    ├── models/
-    │   └── user.model.js
-    ├── dtos/
-    │   ├── user.dto.js
-    │   └── auth.dto.js
-    ├── errors/
-    │   └── app-error.js
-    ├── controllers/
-    │   ├── user.controller.js
-    │   └── auth.controller.js
-    ├── routes/
-    │   ├── user.routes.js
-    │   └── auth.routes.js
-    └── middlewares/
-        ├── validate-body.middleware.js
-        ├── validate-id.middleware.js
-        ├── require-role.middleware.js
-        ├── not-found.middleware.js
-        └── error.middleware.js
-```
-
-Flujo principal: **Route → Middleware / DTO → Controller → Modelo Sequelize → PostgreSQL**.
-
-## Problemas frecuentes
-
-| Mensaje / síntoma | Qué revisar |
-| --- | --- |
-| `password authentication failed` desde pgAdmin | Conectar al puerto `5433` y usar la contraseña real del usuario `postgres`. Cambiar el `.env` no modifica una base ya inicializada. |
-| `relation "users" does not exist` | Crear o migrar la tabla en **`nodepgdb`** y verificar `DB_NAME` / `DB_PORT`. |
-| `column "password" does not exist` | Falta la migración del desafío a la tabla existente. |
-| `type "user_role" does not exist` | Falta ejecutar `CREATE TYPE user_role ...` antes de agregar la columna. |
-| `column "createdAt" does not exist` | Verificar `underscored: true`. |
-| `Missing parameter name ... :/id` | Corregir rutas: `/:id` (no `:/id`). |
-| `GET /api/users/search` devuelve `INVALID_ID` | Declarar `/search` antes de `/:id`. |
-| `port is already allocated` | Evitar el conflicto local manteniendo `5433:5432` y `DB_PORT=5433`. |
-| `ECONNREFUSED` | Ejecutar `docker compose ps` y verificar que Docker esté arriba. |
-| `password` aparece en la respuesta | Usar `toUserResponse`, nunca devolver el modelo Sequelize sin filtrar. |
-| `403` al cambiar roles | Es esperado sin el header de prueba `x-user-role: ROLE_ADMIN`. |
-
-## Seguridad y versionado
-
-`.gitignore` debe incluir, como mínimo:
-
-```gitignore
-node_modules/
-.env
-postgres/
-```
-
-- No commitear contraseñas reales, hashes, datos de PostgreSQL ni archivos `.env`.
-- Versionar `.env.example` con credenciales ficticias.
-- Si un secreto se publicó accidentalmente, hay que **rotarlo**, aunque se borre del último commit.
-- Este proyecto **no implementa autenticación de sesión/token ni autorización segura**. Los endpoints de usuarios no están restringidos a una identidad autenticada: **solo utilizar en entornos locales de práctica**.
-
-Para subir los cambios de documentación y código una vez implementados y probados:
-
-```powershell
-git status
-git add README.md src package.json package-lock.json
-# Agregar api.http si existe y querés versionar las pruebas:
-# git add api.http
-git commit -m "feat: add password hashing, login and roles challenge"
-git push origin main
-```
-
-## Detener el entorno
-
-- **API:** `Ctrl + C` en la terminal de Node.js (cierra el servidor y el pool de Sequelize).
-- **Base de datos:** `docker compose down` (conserva `./postgres/`).
-
-Para volver a iniciar:
-
-```powershell
-docker compose up -d --wait
-npm run dev
-```
-
----
-
-**Proyecto académico:** Kopius — The Academy  
-**Curso:** Node.js — Clase 7  
-**Entrega:** Tarea 013 + Desafío 7.6 (password y roles)
-
-
----
-
-# Clase 8 — Hospital API
-
-Extensión de la API REST desarrollada en Node.js y Express durante la Clase 7 de Kopius Academy.
-
-Esta versión incorpora recursos hospitalarios, relaciones mediante Sequelize, documentación OpenAPI, pruebas con Postman y tests automatizados.
-
-## Tecnologías
-
-- Node.js 24
-- Express
-- PostgreSQL 16
-- Sequelize
-- Docker Compose
-- OpenAPI 3.2.1
-- Swagger UI
-- Postman
-- Supertest
-- Node.js Test Runner (`node:test`)
-
-## Recursos disponibles
-
-La API dispone de 35 operaciones HTTP.
-
-| Recurso | Funcionalidades |
-| --- | --- |
-| Health | Estado de la API |
-| Users | CRUD y búsqueda |
-| Auth | Login |
-| Roles | Actualización de rol |
-| Patients | CRUD y búsqueda |
-| Doctors | CRUD y búsqueda |
-| Nurses | CRUD y búsqueda |
-| Specialties | Listado y detalle |
-| Appointments | CRUD y búsqueda por filtros |
-
-### Rutas principales
-
-**Patients**
-
-- GET /api/patients
-- GET /api/patients/search?keywords=ada
-- GET /api/patients/:id
-- POST /api/patients
-- PATCH /api/patients/:id
-- DELETE /api/patients/:id
-
-**Doctors**
-
-- GET /api/doctors
-- GET /api/doctors/search?keywords=house
-- GET /api/doctors/:id
-- POST /api/doctors
-- PATCH /api/doctors/:id
-- DELETE /api/doctors/:id
-
-**Nurses**
-
-- GET /api/nurses
-- GET /api/nurses/search?keywords=florence
-- GET /api/nurses/:id
-- POST /api/nurses
-- PATCH /api/nurses/:id
-- DELETE /api/nurses/:id
-
-**Specialties**
-
-- GET /api/specialties
-- GET /api/specialties/:id
-
-**Appointments**
-
-- GET /api/appointments
-- GET /api/appointments/search
-- GET /api/appointments/:id
-- POST /api/appointments
-- PATCH /api/appointments/:id
-- DELETE /api/appointments/:id
-
-La búsqueda de appointments admite los parámetros opcionales:
-
-- patientId
-- doctorId
-- date (YYYY-MM-DD)
-
-Los filtros pueden combinarse y utilizan una condición AND.
-
-## Modelo de datos
-
-Los modelos principales son:
-
-- User
-- Specialty
-- Patient
-- Doctor
-- Nurse
-- Appointment
-
-Relaciones:
-
-- Una especialidad puede tener varios médicos.
-- Cada médico pertenece a una especialidad.
-- Un paciente puede tener varios appointments.
-- Un médico puede atender varios appointments.
-- Cada appointment pertenece a un paciente y a un médico.
-
-Las claves foráneas usan restricciones de integridad.
-
-No es posible eliminar un paciente o médico que tenga appointments asociados. En estos casos, la API responde HTTP 409.
-
-## Configuración local
-
-### Requisitos
-
-- Node.js y npm
-- Docker Desktop con Docker Compose
-- Un cliente PostgreSQL, como pgAdmin (opcional)
-
-### Instalar dependencias
-
-```powershell
-npm install
-```
-
-### Variables de entorno
-
-Crear el archivo `.env` con los datos correspondientes al entorno local.
-
-La conexión PostgreSQL de desarrollo utiliza:
-
-```dotenv
-DB_HOST=127.0.0.1
-DB_PORT=5433
-DB_NAME=nodepgdb
-DB_USER=postgres
-DB_PASSWORD=REEMPLAZAR_CON_PASSWORD_LOCAL
-```
-
-No incluir contraseñas reales en Git.
-
-### Levantar PostgreSQL
-
-```powershell
-docker compose up -d --wait
-```
-
-### Sincronizar las tablas
-
-```powershell
 npm run db:sync
-```
-
-### Cargar las especialidades iniciales
-
-```powershell
 npm run db:seed
-```
+~~~
 
-Estos comandos requieren la configuración de la base de desarrollo y los objetos de PostgreSQL necesarios para el modelo User.
+La imagen local de PostgreSQL es **16.15**. Desde Windows se conecta por el puerto **5433**, para no entrar en conflicto con otras instalaciones; dentro del contenedor usa `5432`. La base de desarrollo se llama `nodepgdb`.
 
-No ejecutar scripts de reseteo sobre una base con información que deba conservarse.
+`db:sync` crea las estructuras que falten; no es un sistema de migraciones versionadas. No usar `sync({ force: true })`, `sync({ alter: true })` ni scripts de limpieza sobre datos de producción.
 
-### Iniciar la API
+### 3. Iniciar y comprobar la API
 
-```powershell
+~~~powershell
 npm run dev
-```
+Invoke-RestMethod http://localhost:3000/api/health
+~~~
 
-La aplicación queda disponible en:
+Respuesta esperada en desarrollo:
 
-http://localhost:3000
+~~~json
+{"status":"ok","version":"dev"}
+~~~
 
-## Documentación OpenAPI
+- Documentación interactiva: http://localhost:3000/docs
+- Especificación YAML: http://localhost:3000/openapi.yaml
+- Detener API: `Ctrl+C`.
+- Detener PostgreSQL conservando datos: `docker compose down`.
 
-El contrato completo se encuentra en:
+## Pruebas automáticas
 
-`docs/openapi.yaml`
+La suite usa **otra base de datos**, `hospital_test`. Creala en PostgreSQL local y prepará `.env.test` (sin subirlo a Git):
 
-Swagger UI está disponible en:
-
-http://localhost:3000/docs
-
-El archivo OpenAPI puede validarse con:
-
-```powershell
-npx @redocly/cli lint docs/openapi.yaml
-```
-
-## Pruebas con Postman
-
-Los archivos exportados se encuentran en:
-
-- `docs/postman/Hospital-API.postman_collection.json`
-- `docs/postman/Local.postman_environment.json`
-
-Procedimiento:
-
-1. Iniciar la API con `npm run dev`.
-2. Importar la colección en Postman.
-3. Importar el entorno Local.
-4. Seleccionar el entorno importado.
-5. Ejecutar la colección mediante Collection Runner.
-
-La colección utiliza variables para encadenar los IDs de los registros creados y contiene casos exitosos y de error.
-
-Resultado de la verificación local:
-
-- 187 comprobaciones aprobadas.
-- 0 comprobaciones fallidas.
-
-## Tests automatizados
-
-Los tests de integración utilizan:
-
-- Node.js Test Runner
-- Supertest
-- Sequelize
-- PostgreSQL
-
-La base utilizada para las pruebas es `hospital_test`, independiente de la base de desarrollo `nodepgdb`.
-
-### Variables de prueba
-
-Configurar `.env.test` con:
-
-```dotenv
+~~~dotenv
 NODE_ENV=test
+PORT=3000
+CORS_ORIGIN=http://localhost:5173
 DB_HOST=127.0.0.1
 DB_PORT=5433
 DB_NAME=hospital_test
 DB_USER=postgres
-DB_PASSWORD=REEMPLAZAR_CON_PASSWORD_LOCAL
-```
+DB_PASSWORD=CAMBIAR_CONTRASENA_LOCAL
+JWT_SECRET=SECRETO_EXCLUSIVO_PARA_TESTS_DE_AL_MENOS_32_BYTES
+DB_LOGGING=false
+~~~
 
-### Ejecutar los tests
+Luego ejecutá:
 
-```powershell
+~~~powershell
 npm test
-```
+~~~
 
-Los tests comprueban:
+El script `test/setup.js` verifica que las operaciones de preparación y limpieza se ejecuten contra `hospital_test`, nunca contra la base de desarrollo. La suite cubre CRUD, validaciones, roles, JWT, Refresh Token, rotación, reutilización y logout.
 
-- Health.
-- Regresión del recurso Users.
-- CRUD de pacientes, médicos y enfermeros.
-- Listado y detalle de especialidades.
-- Relaciones entre pacientes, médicos y appointments.
-- Búsqueda de appointments por paciente, médico y fecha.
-- Validaciones HTTP 400.
-- Recursos inexistentes HTTP 404.
-- Conflictos de unicidad HTTP 409.
-- Restricciones de claves foráneas.
-- Formato de los DTOs de respuesta.
+La colección manual de Postman está en `docs/postman/`. **No reutilizar sus credenciales de ejemplo en producción**.
 
-Resultado de la última ejecución local:
+## Autenticación y seguridad
 
-- 14 tests aprobados.
-- 0 fallidos.
+### Login — POST `/api/auth/login`
 
-La suite recrea el esquema exclusivamente en `hospital_test` y cierra las conexiones al finalizar.
+Body JSON:
 
-## Consideraciones de seguridad
+~~~json
+{"email":"usuario@ejemplo.com","password":"CONTRASENA_DEL_USUARIO"}
+~~~
 
-- Las respuestas del recurso Users no exponen contraseñas.
-- Los campos internos de Sequelize no se exponen en los DTOs públicos.
-- Los endpoints aplican validaciones de entrada.
-- El cambio de rol mediante `x-user-role` es un mecanismo demostrativo para fines educativos; no constituye una autenticación segura.
-- El entorno de pruebas está separado de la base de desarrollo.
-- Los archivos `.env` y `.env.test` no deben subirse al repositorio.
+Con credenciales válidas y un usuario activo, devuelve **200**:
 
-## Estado del proyecto
+~~~json
+{"accessToken":"<JWT>","tokenType":"Bearer","expiresIn":900}
+~~~
 
-- Modelos y relaciones implementados.
-- Endpoints REST funcionales.
-- Contrato OpenAPI validado.
-- Swagger UI funcionando.
-- Colección Postman verificada.
-- Tests automatizados ejecutados correctamente.
+También envía un Refresh Token opaco en la cookie **`refreshToken`**. En producción es `HttpOnly`, `Secure`, `SameSite=Strict`, `Path=/api/auth`, con duración de **7 días**. El Access Token tiene duración de **15 minutos** y se envía como `Authorization: Bearer <JWT>`.
 
-# Clase 9 — Tarea 015: Autenticación y autorización con JWT
+### Perfil — GET `/api/auth/me`
 
-## Descripción
+Requiere Bearer JWT y devuelve el usuario público (`id`, `name`, `email`, `role`). No se devuelve el campo `password`.
 
-En esta etapa se amplió **Hospital API**, desarrollada durante las Clases 7 y 8 de Kopius Academy, para incorporar autenticación y autorización mediante **JSON Web Tokens (JWT)**.
+### Renovación — POST `/api/auth/refresh`
 
-La API permite identificar usuarios mediante correo electrónico y contraseña, emitir tokens de acceso y restringir las operaciones sobre los recursos hospitalarios según el rol del usuario autenticado.
+No necesita body ni Bearer Token: usa la cookie `refreshToken`. Devuelve un **nuevo Access Token** y **rota la cookie**; en PostgreSQL solamente se guarda el SHA-256 del Refresh Token. Los tokens usados se revocan. La reutilización detectada de un Refresh Token revocado provoca la revocación de otras sesiones refresh del usuario. Una cookie ausente, vencida o inválida da **401 `INVALID_REFRESH_TOKEN`**.
 
-También se incorporaron medidas adicionales de seguridad, documentación OpenAPI con autenticación Bearer y pruebas de integración.
+### Cierre de sesión — POST `/api/auth/logout`
 
-## Tecnologías utilizadas
+Revoca el Refresh Token de la cookie cuando existe, borra la cookie en el cliente y responde **204 No Content**. Después, intentar renovar sin cookie devuelve **401**. El Access Token JWT emitido antes del logout podría seguir siendo válido hasta vencer (máximo 15 minutos).
 
-- Node.js y JavaScript ES Modules
-- Express
-- PostgreSQL y Sequelize
-- bcrypt para hashing y verificación de contraseñas
-- jsonwebtoken para generación y validación de JWT
-- Helmet para cabeceras HTTP de seguridad
-- express-rate-limit para limitar intentos de login
-- Swagger UI y OpenAPI
-- Postman para pruebas HTTP
-- Supertest y node:test para tests automatizados
-- Docker Compose para PostgreSQL
+**Controles adicionales:** bcrypt para contraseñas, Yup para entrada, Helmet para headers, límite de 10 intentos fallidos de login por IP cada 15 minutos (en memoria), CORS configurable y `trust proxy` en producción. El limitador en memoria no coordina múltiples réplicas; esta arquitectura de aprendizaje no sustituye una revisión de seguridad para datos sanitarios reales.
 
-## Autenticación mediante JWT
+### Probar autenticación en producción
 
-### POST /api/auth/login
+Configurar en Postman el origen `https://api-production-08859644.up.railway.app` y ejecutar, en este orden:
 
-Permite autenticar un usuario mediante sus credenciales.
+1. Login válido → **200**, JWT y cookie.
+2. `GET /api/auth/me` con Bearer → **200**, rol correcto.
+3. Refresh con cookie → **200**, token renovado.
+4. Logout con cookie actual → **204**.
+5. Refresh después de logout, sin cookie → **401**.
 
-**Request:**
+No compartir contraseñas, cookies ni JWT en issues, commits o capturas públicas.
 
-```http
-POST /api/auth/login
-Content-Type: application/json
-```
+## Infraestructura de producción en Railway
 
-```json
-{
-  "email": "usuario@hospital.local",
-  "password": "PASSWORD_DEL_USUARIO"
-}
-```
+Proyecto `hospital-api`, environment `production` y dos servicios: **`api`** (Node.js) y **`Postgres`** (PostgreSQL 16 con red privada). La base **no** necesita acceso público. El servicio `api` publica un dominio HTTPS y escucha internamente en el puerto **8080**.
 
-**Respuesta exitosa — HTTP 200:**
+Variables del servicio `api`:
 
-```json
-{
-  "accessToken": "eyJhbGciOiJIUzI1NiIs...",
-  "tokenType": "Bearer",
-  "expiresIn": 900
-}
-```
+| Variable | Valor o fuente |
+| --- | --- |
+| `NODE_ENV` | `production` |
+| `PORT` | `8080` |
+| `DB_HOST` | `${{Postgres.PGHOST}}` |
+| `DB_PORT` | `${{Postgres.PGPORT}}` |
+| `DB_NAME` | `${{Postgres.PGDATABASE}}` |
+| `DB_USER` | `${{Postgres.PGUSER}}` |
+| `DB_PASSWORD` | `${{Postgres.PGPASSWORD}}` |
+| `JWT_SECRET` | Secreto aleatorio de al menos 32 bytes, configurado solo en Railway |
+| `DB_LOGGING` | `false` |
+| `CORS_ORIGIN` | Orígenes web permitidos, separados por coma, si se utiliza frontend |
 
-El Access Token:
+Configuración del servicio: **Healthcheck Path** `/api/health`, **Target Port** `8080`, **Pre-deploy Command** `npm run db:sync:prod`. La sincronización se usa para crear el esquema inicial, **no** para reemplazar migraciones en futuras evoluciones.
 
-- Se firma mediante HS256.
-- Tiene una duración de 15 minutos.
-- Contiene los claims `sub`, `role`, `iss`, `aud`, `iat` y `exp`.
-- No contiene contraseñas ni información clínica.
-- Debe enviarse en el header `Authorization` para acceder a recursos protegidos.
+> El valor `REFRESH_TOKEN_TTL_DAYS` no se utiliza en el código actual; la duración de siete días está definida en `src/utils/refresh-token.js`. Tampoco hace falta configurar `APP_VERSION` manualmente: se incorpora a la imagen en la fase de build.
 
-Las credenciales incorrectas devuelven `401 INVALID_CREDENTIALS`, sin revelar si el correo electrónico existe.
+## Flujo CI/CD: build una vez, desplegar por digest
 
-Las cuentas inactivas tampoco pueden iniciar sesión.
+| Evento | Workflow | Resultado |
+| --- | --- | --- |
+| PR o push a `main` | `.github/workflows/ci.yml` | Tests Node 24 / Postgres 16 y Docker build sin publicar |
+| Push de tag SemVer `vX.Y.Z` de un commit de `main` | `.github/workflows/release.yml` | Reutiliza CI, verifica tag y publica en GHCR una imagen inmutable por digest; crea GitHub *prerelease* |
+| Publicación de GitHub Release (*released*) o ejecución manual desde un tag | `.github/workflows/promote.yml` | Valida imagen/digest, solicita aprobación de `production`, actualiza Railway, espera `SUCCESS` y hace smoke test |
 
-### GET /api/auth/me
+La imagen de producción tiene formato:
 
-Devuelve el perfil público del usuario autenticado.
+~~~text
+ghcr.io/fgp2001/hospital-api:<VERSION>
+~~~
 
-**Request:**
+Ejemplo del release desplegado:
 
-```http
-GET /api/auth/me
-Authorization: Bearer ACCESS_TOKEN
-```
+~~~text
+ghcr.io/fgp2001/hospital-api:1.0.1
+~~~
 
-**Respuesta exitosa — HTTP 200:**
+**No sobrescribir ni mover tags ya publicados.** Una nueva versión implica un nuevo tag. Un PR mergeado a `main` no despliega automáticamente.
 
-```json
-{
-  "data": {
-    "id": 1,
-    "name": "Usuario de prueba",
-    "email": "usuario@hospital.local",
-    "role": "ADMIN"
-  }
-}
-```
+### Publicar una nueva versión
 
-El perfil se obtiene desde PostgreSQL después de verificar el JWT.
+1. Crear una rama, abrir PR, esperar los dos jobs verdes y fusionar a `main`.
+2. Actualizar `main` local y verificar el estado limpio.
+3. Crear un tag anotado **nuevo**, en un commit de `main`:
 
-La respuesta utiliza un DTO público, por lo que no expone el hash de contraseña.
-
-## Usuarios y roles
-
-El modelo `User` dispone de:
-
-| Campo | Descripción |
-|---|---|
-| id | Identificador del usuario |
-| name | Nombre |
-| email | Correo electrónico único |
-| password | Hash bcrypt de la contraseña |
-| role | Rol de autorización |
-| isActive | Estado de la cuenta |
-
-Los roles utilizados en esta versión son:
-
-- `ADMIN`
-- `DOCTOR`
-- `RECEPTIONIST`
-
-Los roles anteriores de la Clase 7 (`ROLE_USER` y `ROLE_ADMIN`) fueron reemplazados en las reglas de negocio por los nuevos roles.
-
-La asignación y modificación de roles está restringida a usuarios administradores.
-
-## Autorización de recursos
-
-Se implementaron dos middlewares principales:
-
-**authenticate**
-
-Verifica que la petición tenga un JWT válido, comprueba su firma, expiración, emisor y audiencia, y recupera el usuario actual desde PostgreSQL.
-
-**authorize**
-
-Comprueba que el usuario autenticado tenga uno de los roles autorizados para ejecutar la operación solicitada.
-
-### Matriz de permisos
-
-| Recurso | ADMIN | DOCTOR | RECEPTIONIST |
-|---|---|---|---|
-| Users | CRUD y roles | Sin acceso | Sin acceso |
-| Patients | CRUD completo | Lectura | Lectura, creación y actualización |
-| Doctors | CRUD completo | Lectura | Lectura |
-| Nurses | CRUD completo | Lectura | Lectura |
-| Specialties | Lectura | Lectura | Lectura |
-| Appointments | CRUD completo | Lectura, creación y actualización | Lectura, creación y actualización |
-
-Las operaciones de eliminación quedan reservadas al rol ADMIN cuando corresponda.
-
-Esta matriz implementa permisos por función y rol. No incorpora todavía restricciones de acceso por pertenencia a un paciente o médico específico.
-
-### Respuestas de autorización
-
-**401 Unauthorized**
-
-Se utiliza cuando no existe una autenticación válida.
-
-Ejemplos:
-
-- No se envía un Access Token.
-- El token tiene una firma inválida.
-- El token está vencido.
-- El usuario ya no existe o está inactivo.
-
-**403 Forbidden**
-
-Se utiliza cuando el usuario está autenticado, pero no posee los permisos necesarios.
-
-Por ejemplo, cuando un usuario `RECEPTIONIST` intenta eliminar un paciente.
-
-El antiguo mecanismo de autorización mediante `x-user-role` fue eliminado. Los permisos se obtienen exclusivamente de la identidad autenticada y su rol vigente.
-
-## Medidas adicionales de seguridad
-
-### Hashing de contraseñas
-
-Las contraseñas se almacenan mediante bcrypt. Nunca se devuelve el campo `password` en las respuestas de la API.
-
-### Helmet
-
-Se incorporó Helmet para establecer cabeceras HTTP de seguridad.
-
-Swagger UI utiliza un archivo JavaScript externo (`docs/swagger-init.js`) para funcionar con la política Content Security Policy.
-
-### Rate limiting
-
-El endpoint `POST /api/auth/login` cuenta con un limitador de intentos.
-
-La configuración implementada permite hasta 10 intentos fallidos durante una ventana de 15 minutos por IP, utilizando almacenamiento en memoria.
-
-Cuando se supera el límite, la API devuelve:
-
-**HTTP 429 Too Many Requests**
-
-```json
-{
-  "error": {
-    "code": "TOO_MANY_REQUESTS",
-    "message": "Too many login attempts, please try again later"
-  }
-}
-```
-
-### Validación y DTOs
-
-Los cuerpos de entrada se validan mediante Yup.
-
-Los DTOs de salida evitan exponer propiedades internas y credenciales.
-
-El servidor limita el tamaño del cuerpo JSON recibido.
-
-## Configuración de JWT
-
-La aplicación utiliza la variable de entorno `JWT_SECRET`.
-
-Esta variable debe contener un secreto aleatorio de alta entropía y no debe almacenarse en el repositorio.
-
-Ejemplo de configuración local:
-
-```dotenv
-NODE_ENV=development
-PORT=3000
-CORS_ORIGIN=http://localhost:5173
-
-DB_HOST=127.0.0.1
-DB_PORT=5433
-DB_NAME=nodepgdb
-DB_USER=postgres
-DB_PASSWORD=REEMPLAZAR_CON_PASSWORD_LOCAL
-
-JWT_SECRET=REEMPLAZAR_CON_SECRETO_ALEATORIO
-```
-
-Para generar un secreto desde Node.js:
-
-```powershell
-node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"
-```
-
-Los archivos `.env` y `.env.test` contienen configuraciones privadas y no deben subirse a Git.
-
-Se deben utilizar secretos distintos para desarrollo y pruebas.
-
-## Documentación Swagger y OpenAPI
-
-La especificación se encuentra en:
-
-`docs/openapi.yaml`
-
-La documentación interactiva está disponible en:
-
-http://localhost:3000/docs
-
-Swagger UI permite autenticar las peticiones mediante el esquema `bearerAuth`.
-
-### Uso de Swagger con JWT
-
-1. Iniciar la API.
-2. Abrir `/docs`.
-3. Ejecutar `POST /api/auth/login`.
-4. Copiar `accessToken` de la respuesta.
-5. Presionar **Authorize**.
-6. Pegar el token, sin el prefijo `Bearer`.
-7. Ejecutar los endpoints protegidos.
-
-El contrato documenta las respuestas de autenticación y autorización, incluyendo los estados `401`, `403` y `429` cuando corresponden.
-
-Para validar OpenAPI:
-
-```powershell
+~~~powershell
+git switch main
+git pull origin main
+git status
+git tag -a vX.Y.Z -m "Hospital API vX.Y.Z"
+git push origin vX.Y.Z
+~~~
+
+4. Esperar los tres jobs verdes en **Release**. Confirmar que el digest del GHCR aparece en el GitHub Release.
+5. Convertir el *prerelease* en release publicado para disparar **Promote**.
+6. Aprobar el job desde **GitHub Environments → production** (si la regla de aprobación está habilitada).
+7. Comprobar que Railway termina en `SUCCESS` y que `/api/health` devuelve `{"status":"ok","version":"X.Y.Z"}`.
+
+GitHub Environment `production` contiene el secret `RAILWAY_TOKEN` y las variables `RAILWAY_PROJECT_ID`, `RAILWAY_ENVIRONMENT_ID`, `RAILWAY_SERVICE_ID` y `PRODUCTION_URL` (obligatoriamente URL **HTTPS** completa, sin `/api/health`). El token de Railway debe tener acceso limitado al environment de producción.
+
+### Rollback
+
+El workflow `Promote` acepta `workflow_dispatch` y el input `tag` para reutilizar una imagen existente. Seleccionar **Use workflow from** un **tag que ya contenga el workflow**, como `v1.0.1`, e ingresar como input la versión anterior a desplegar (por ejemplo `v1.0.0`). Validar el digest y solicitar aprobación antes de ejecutarlo.
+
+Un rollback **no** deshace cambios de base de datos; cualquier modificación futura del esquema debe tener un plan de migración compatible.
+
+## Bootstrap del primer administrador de producción
+
+El script `scripts/bootstrap-admin.js` es idempotente por email, solo se ejecuta con `NODE_ENV=production` y crea un usuario con rol `ADMIN` y contraseña hasheada. No se ejecuta automáticamente ni usa el usuario de prueba local.
+
+Desde una sesión de terminal con Railway CLI autenticada y el proyecto vinculado:
+
+~~~powershell
+railway ssh --service api --environment production
+~~~
+
+Si `railway` no aparece en PowerShell con la instalación actual de NVM, puede ejecutarse el JS de la CLI directamente:
+
+~~~powershell
+$prefix = (npm config get prefix).Trim()
+$railwayJs = Join-Path $prefix 'node_modules\@railway\cli\bin\railway.js'
+node $railwayJs ssh --service api --environment production
+~~~
+
+**Dentro del contenedor**, en una sesión Bash:
+
+~~~bash
+export ADMIN_NAME="Administrador"
+export ADMIN_EMAIL="admin@example.com"  # reemplazar por correo real
+read -r -s -p "Contraseña ADMIN: " ADMIN_PASSWORD
+echo
+export ADMIN_PASSWORD
+npm run db:bootstrap-admin
+unset ADMIN_PASSWORD ADMIN_EMAIL ADMIN_NAME
+~~~
+
+Nunca imprimir ni compartir `ADMIN_PASSWORD`. Si el email ya existe, el script informa que no realizó cambios. La creación inicial de usuarios debe hacerse antes de usar los endpoints ADMIN; no ejecutar el script `scripts/create-test-user.js` en producción.
+
+## Estructura relevante
+
+~~~text
+hospital-api/
+├── .github/workflows/{ci,release,promote}.yml
+├── .env.example
+├── Dockerfile
+├── docker-compose.yaml
+├── docs/openapi.yaml
+├── docs/postman/
+├── scripts/{db-sync,db-seed,bootstrap-admin}.js
+├── src/{app,server}.js
+├── src/{config,models,controllers,routes,dtos,middlewares,utils}/
+├── test/integration.test.js
+└── README.MD
+~~~
+
+## Comprobaciones y problemas frecuentes
+
+| Situación | Revisión |
+| --- | --- |
+| PostgreSQL local rechaza la contraseña | `DB_PORT=5433`, credenciales del contenedor y persistencia del volumen |
+| `hospital_test` no existe | Crear la base de pruebas antes de ejecutar `npm test` |
+| Railway falla en pre-deploy | Referencias `DB_*`, estado privado de Postgres y logs de `db:sync:prod` |
+| API devuelve 502 / healthcheck falla | `PORT=8080`, Target Port, DB, logs de `api` |
+| Smoke test indica que `PRODUCTION_URL` no usa HTTPS | Configurar `https://...up.railway.app` completo en GitHub Environment |
+| Refresh después de logout → 401 | Comportamiento esperado; cookie revocada o eliminada |
+| Postman devuelve 404 y `curl` devuelve 401 | Verificar método POST y URL efectiva en Postman Console |
+| `railway.cmd` no se encuentra con NVM | Ejecutar Railway CLI desde `node $railwayJs`; revisar instalación y PATH |
+
+Validar la especificación OpenAPI antes de publicar una modificación:
+
+~~~powershell
 npx @redocly/cli lint docs/openapi.yaml
-```
+~~~
 
-## Pruebas con Postman
+## Alcance educativo y evolución
 
-La colección se encuentra en:
+El proyecto evolucionó desde usuarios y hashing de contraseñas (Clase 7), pasando por entidades hospitalarias, roles y tests de integración (Clase 8), hasta Refresh Tokens, CI/CD y despliegue controlado (Clase 9 y prácticas posteriores). El nombre del recurso utilizado es **Appointments**.
 
-`docs/postman/Hospital-API.postman_collection.json`
-
-Y el entorno local en:
-
-`docs/postman/Local.postman_environment.json`
-
-La colección utiliza autenticación Bearer mediante una variable `accessToken`, obtenida después del login.
-
-Se actualizaron las pruebas que dependían de la autenticación simulada y del formato anterior de respuesta del login.
-
-**Resultado de las pruebas manuales:**
-
-- 187 comprobaciones aprobadas.
-- 0 fallidas.
-
-Las credenciales y los tokens de prueba no deben incluirse en el archivo exportado para la entrega.
-
-## Tests automatizados
-
-Los tests se encuentran en:
-
-`test/integration.test.js`
-
-Se utilizan:
-
-- Node.js Test Runner
-- Supertest
-- Sequelize
-- PostgreSQL
-
-La suite trabaja con la base independiente `hospital_test`.
-
-La preparación del esquema está implementada en:
-
-`test/setup.js`
-
-Antes de sincronizar o limpiar tablas, se verifica que la conexión corresponda a la base `hospital_test`, evitando operaciones destructivas sobre `nodepgdb`.
-
-Para ejecutar:
-
-```powershell
-npm test
-```
-
-### Cobertura
-
-Los tests comprueban:
-
-- Funcionamiento de los endpoints hospitalarios.
-- Creación, consulta, actualización y eliminación de recursos.
-- Validaciones de entrada y errores HTTP.
-- Relaciones y restricciones de integridad.
-- Login con credenciales válidas.
-- Generación y validación de JWT.
-- Perfil del usuario autenticado.
-- Acceso sin token.
-- Tokens inválidos y expirados.
-- Restricciones por roles.
-- Usuarios inactivos.
-- Imposibilidad de autorizar mediante `x-user-role`.
-- Respuestas uniformes ante credenciales incorrectas.
-
-**Resultado de la suite de integración:**
-
-- 24 tests automatizados aprobados.
-- 0 fallidos.
-
-## Ejecución del proyecto
-
-Instalar dependencias:
-
-```powershell
-npm install
-```
-
-Levantar PostgreSQL:
-
-```powershell
-docker compose up -d --wait
-```
-
-Configurar las variables del archivo `.env`.
-
-Iniciar la aplicación:
-
-```powershell
-npm run dev
-```
-
-Ejecutar los tests automatizados:
-
-```powershell
-npm test
-```
-
-La aplicación utiliza el puerto 3000 de forma predeterminada y PostgreSQL está disponible en el puerto local 5433.
-
-## Desafío — Refresh Tokens: rotación y revocación de sesiones
-
-### Descripción
-
-Se implementó un sistema de autenticación basado en dos tokens con responsabilidades diferentes:
-
-- **Access Token:** JWT de corta duración utilizado para autorizar las peticiones a los recursos protegidos.
-- **Refresh Token:** token opaco de larga duración que permite renovar el Access Token sin solicitar nuevamente las credenciales del usuario.
-
-La implementación incorpora persistencia de Refresh Tokens en PostgreSQL, rotación automática, revocación de sesiones y detección de reutilización de tokens revocados.
-
-### Access Token vs. Refresh Token
-
-| Característica | Access Token | Refresh Token |
-|---|---|---|
-| Propósito | Autorizar peticiones HTTP | Renovar el Access Token |
-| Duración | 15 minutos | 7 días |
-| Formato | JWT firmado con HS256 | Token aleatorio opaco |
-| Validación | Firma, expiración, issuer y audience | Hash SHA-256 y estado en PostgreSQL |
-| Almacenamiento | Cliente | Hash en PostgreSQL |
-| Transporte | Authorization: Bearer | Cookie HttpOnly |
-
-### Persistencia de Refresh Tokens
-
-Se incorporó el modelo `RefreshToken`, asociado al modelo `User`.
-
-Tabla: `refresh_tokens`
-
-| Campo | Descripción |
-|---|---|
-| id | Identificador del registro |
-| user_id | Usuario propietario |
-| token_hash | Hash SHA-256 del Refresh Token |
-| expires_at | Fecha de vencimiento |
-| revoked_at | Fecha de revocación; NULL si está activo |
-| created_at | Fecha de creación |
-| updated_at | Fecha de actualización |
-
-El token original se genera mediante `crypto.randomBytes(48).toString("base64url")`.
-
-Para almacenarlo se calcula un hash SHA-256. El valor original nunca se persiste en PostgreSQL.
-
-### Configuración de la cookie
-
-El Refresh Token se entrega mediante una cookie con los siguientes atributos:
-
-| Propiedad | Configuración |
-|---|---|
-| Nombre | `refreshtoken` |
-| HttpOnly | true |
-| Secure | true en producción |
-| SameSite | Strict |
-| Path | `/api/auth` |
-| Max-Age | 7 días |
-
-La cookie HttpOnly evita que JavaScript del navegador pueda acceder directamente al Refresh Token.
-
-En producción se requiere HTTPS. Los clientes web deben utilizar el envío de credenciales y respetar las políticas CORS y las protecciones CSRF correspondientes.
-
-### Endpoints implementados
-
-#### POST /api/auth/login
-
-Autentica al usuario mediante email y contraseña.
-
-1. Busca el usuario en PostgreSQL.
-2. Verifica la contraseña mediante bcrypt.
-3. Comprueba que la cuenta esté activa.
-4. Genera un Access Token JWT.
-5. Genera un Refresh Token aleatorio.
-6. Guarda su hash en `refresh_tokens`.
-7. Establece la cookie HttpOnly.
-
-Respuesta HTTP 200:
-
-```json
-{
-  "accessToken": "eyJhbGciOiJIUzI1NiIs...",
-  "tokenType": "Bearer",
-  "expiresIn": 900
-}
-```
-
-El Refresh Token se entrega mediante `Set-Cookie`, no dentro del JSON.
-
-#### POST /api/auth/refresh
-
-Renueva la sesión utilizando exclusivamente la cookie Refresh Token.
-
-El procedimiento:
-
-1. Recupera la cookie `refreshtoken`.
-2. Calcula su hash SHA-256.
-3. Busca el registro correspondiente en PostgreSQL.
-4. Comprueba que exista, que no haya expirado y que no esté revocado.
-5. Recupera el usuario y verifica que continúe activo.
-6. Revoca el Refresh Token utilizado.
-7. Genera y persiste un nuevo Refresh Token.
-8. Emite un nuevo Access Token.
-9. Establece una nueva cookie HttpOnly.
-
-Las operaciones de rotación se ejecutan dentro de una transacción de Sequelize, con bloqueo del registro para evitar rotaciones concurrentes exitosas del mismo token.
-
-Respuesta HTTP 200:
-
-```json
-{
-  "accessToken": "eyJhbGciOiJIUzI1NiIs...",
-  "tokenType": "Bearer",
-  "expiresIn": 900
-}
-```
-
-El servidor devuelve una nueva cookie `refreshtoken`.
-
-Si el token no existe, expiró o fue revocado, responde HTTP 401 con `INVALID_REFRESH_TOKEN`.
-
-#### Detección de reutilización
-
-Si un Refresh Token que ya fue revocado vuelve a presentarse, el servidor interpreta el evento como una posible reutilización de un token comprometido.
-
-En ese caso:
-
-- Revoca todas las sesiones activas del usuario.
-- Devuelve HTTP 401.
-- Elimina la cookie presentada.
-
-Esta política permite invalidar preventivamente las sesiones restantes ante una posible filtración del token.
-
-Los Access Tokens previamente emitidos no se revocan automáticamente: mantienen su validez hasta su expiración, con una duración máxima de 15 minutos.
-
-#### POST /api/auth/logout
-
-Cierra la sesión actual.
-
-1. Recupera la cookie `refreshtoken`.
-2. Calcula su hash.
-3. Busca el registro en PostgreSQL.
-4. Si está activo, establece `revoked_at`.
-5. Limpia la cookie del cliente.
-6. Responde HTTP 204 No Content.
-
-El cierre de sesión revoca la sesión correspondiente al Refresh Token presentado. Las demás sesiones del usuario permanecen activas, salvo que se detecte reutilización de un token revocado.
-
-### Flujo completo de autenticación
-
-1. El usuario inicia sesión mediante `POST /api/auth/login`.
-2. Recibe un Access Token de 15 minutos y una cookie Refresh Token de 7 días.
-3. Utiliza el Access Token para acceder a los recursos protegidos.
-4. Cuando necesita renovar la sesión, ejecuta `POST /api/auth/refresh`.
-5. El servidor revoca el Refresh Token anterior y entrega un nuevo par.
-6. Cuando el usuario cierra sesión, ejecuta `POST /api/auth/logout`.
-7. El Refresh Token queda revocado y la cookie se elimina.
-
-### Seguridad
-
-La implementación incorpora:
-
-- Hash SHA-256 de Refresh Tokens.
-- Generación de tokens mediante `crypto.randomBytes`.
-- Persistencia de sesiones en PostgreSQL.
-- Rotación mediante transacciones.
-- Bloqueo de registros durante la renovación.
-- Detección de reutilización de tokens revocados.
-- Revocación de todas las sesiones activas ante una reutilización detectada.
-- Cookies HttpOnly, SameSite Strict y Secure en producción.
-- Verificación del estado activo del usuario.
-- Respuestas de error estandarizadas.
-- Separación entre Access Token y Refresh Token.
-
-### Documentación OpenAPI
-
-Los endpoints de autenticación y renovación están documentados en:
-
-`docs/openapi.yaml`
-
-Se utilizan dos esquemas de seguridad:
-
-- `bearerAuth`: JWT para acceder a los recursos protegidos.
-- `refreshCookie`: cookie HttpOnly para renovar o cerrar sesiones.
-
-Swagger UI permite consultar y probar los endpoints de autenticación.
-
-Disponible en:
-
-http://localhost:3000/docs
-
-### Pruebas de Refresh Tokens
-
-Se incorporaron pruebas automatizadas con Node.js Test Runner y Supertest para comprobar:
-
-- Login y persistencia del hash.
-- Emisión de la cookie HttpOnly.
-- Rotación del Refresh Token.
-- Revocación del token anterior.
-- Logout y limpieza de la cookie.
-- Rechazo de tokens revocados.
-- Detección de reutilización.
-- Revocación de todas las sesiones activas.
-- Rechazo de Refresh Tokens vencidos.
-
-Las pruebas se ejecutan exclusivamente contra `hospital_test`.
-
-Comando:
-
-```powershell
-npm test
-```
-
-Resultado de la última ejecución:
-
-- 29 tests aprobados.
-- 0 tests fallidos.
-
-### Pruebas con Postman
-
-La colección de Postman incorpora un flujo específico para Refresh Tokens:
-
-- Login y captura de cookie.
-- Renovación de Access Token.
-- Rotación de Refresh Token.
-- Reutilización de un token revocado.
-- Revocación de sesiones restantes.
-- Logout.
-- Rechazo de tokens revocados.
-- Renovación sin cookie.
-
-Los archivos se encuentran en:
-
-- `docs/postman/Hospital-API.postman_collection.json`
-- `docs/postman/Local.postman_environment.json`
-
-Las credenciales y tokens utilizados durante las pruebas no deben incluirse en el repositorio.
-
-
+No utilizar este proyecto con información real de pacientes sin una evaluación de seguridad, privacidad, cumplimiento y operaciones acorde al entorno de destino.
