@@ -1,12 +1,17 @@
 openapi: 3.2.1
 info:
   title: Hospital API
-  summary: API REST hospitalaria - Clase 8 / Tarea 014
-  description: Proyecto educativo Node.js, Express, Sequelize y PostgreSQL. Incluye los endpoints previos de usuarios,
-    login y roles de Clase 7. El recurso se denomina Appointments. El login no emite token; x-user-role simula autorización
-    y es inseguro para producción.
-  version: 1.0.0
+  summary: API REST hospitalaria con JWT, roles y Refresh Tokens
+  description: >
+    Proyecto educativo con Node.js 24, Express, PostgreSQL y Sequelize.
+    Autenticacion mediante JWT Bearer y cookie refreshToken con rotacion/revocacion.
+    Los roles permitidos son ADMIN, DOCTOR y RECEPTIONIST; los permisos se
+    verifican en el servidor.
+    El recurso de turnos se denomina Appointments.
+  version: 1.0.1
 servers:
+  - url: https://api-production-08859644.up.railway.app
+    description: Produccion - Railway (release desplegado v1.0.1)
   - url: http://localhost:3000
     description: Desarrollo local
 security:
@@ -17,7 +22,7 @@ tags:
   - name: Users
     description: Gestión de usuarios y roles de Clase 7
   - name: Auth
-    description: Comprobación de credenciales, sin token
+    description: Login JWT, perfil autenticado, renovacion y cierre de sesion
   - name: Patients
     description: Gestión de pacientes
   - name: Doctors
@@ -31,29 +36,30 @@ tags:
 paths:
   /api/health:
     get:
-      tags:
-        - Health
-      summary: Estado de la API
+      tags: [Health]
+      summary: Estado y version de la API
       operationId: getHealth
       security: []
       responses:
         '200':
-          description: La API está disponible
+          description: API disponible
           content:
             application/json:
               schema:
                 type: object
-                required:
-                  - status
+                required: [status, version]
                 properties:
                   status:
                     type: string
-                    examples:
-                      - ok
+                    const: ok
+                  version:
+                    type: string
+                    description: Version incorporada a la imagen Docker o dev en local
               examples:
-                example:
+                production:
                   value:
                     status: ok
+                    version: 1.0.1
   /api/users:
     get:
       tags:
@@ -82,7 +88,7 @@ paths:
                       - id: 1
                         name: Ada Lovelace
                         email: ada@example.com
-                        role: ROLE_USER
+                        role: RECEPTIONIST
     post:
       tags:
         - Users
@@ -119,7 +125,7 @@ paths:
                       id: 1
                       name: Ada Lovelace
                       email: ada@example.com
-                      role: ROLE_USER
+                      role: RECEPTIONIST
           headers:
             Location:
               description: Ruta del recurso creado
@@ -169,7 +175,7 @@ paths:
                       - id: 1
                         name: Ada Lovelace
                         email: ada@example.com
-                        role: ROLE_USER
+                        role: RECEPTIONIST
   /api/users/{id}:
     parameters:
       - $ref: '#/components/parameters/Id'
@@ -197,7 +203,7 @@ paths:
                       id: 1
                       name: Ada Lovelace
                       email: ada@example.com
-                      role: ROLE_USER
+                      role: RECEPTIONIST
         '400':
           $ref: '#/components/responses/InvalidId'
         '404':
@@ -236,7 +242,7 @@ paths:
                       id: 1
                       name: Ada Lovelace
                       email: ada@example.com
-                      role: ROLE_USER
+                      role: RECEPTIONIST
         '400':
           $ref: '#/components/responses/ValidationError'
         '404':
@@ -1264,12 +1270,14 @@ paths:
           $ref: '#/components/responses/SpecialtyNotFound'
   /api/auth/login:
     post:
-      tags:
-        - Auth
-      summary: Comprobar email y contraseña (sin token)
+      tags: [Auth]
+      summary: Iniciar sesion y emitir Access Token JWT
       operationId: login
       security: []
-      description: Verifica credenciales mediante bcrypt. No inicia una sesión ni emite JWT.
+      description: >
+        Verifica email y contrasena con bcrypt y comprueba que el usuario este
+        activo. Devuelve un Access Token JWT de 15 minutos y establece una
+        cookie HttpOnly refreshToken de siete dias.
       requestBody:
         required: true
         content:
@@ -1282,35 +1290,35 @@ paths:
                   email: ada@example.com
                   password: ClaveDePrueba123!
       responses:
-        "200":
-          description: Autenticación exitosa
+        '200':
+          description: Credenciales validas; JWT y cookie Refresh Token
           headers:
             Set-Cookie:
-              description: Cookie HttpOnly con el Refresh Token
+              description: >
+                Cookie refreshToken; HttpOnly, SameSite=Strict, Path=/api/auth,
+                Secure en produccion HTTPS.
               schema:
                 type: string
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AccessTokenResponse"
+                $ref: '#/components/schemas/AccessTokenResponse'
               examples:
                 example:
                   value:
-                    data:
-                      id: 1
-                      name: Ada Lovelace
-                      email: ada@example.com
-                      role: ROLE_USER
+                    accessToken: eyJhbGciOiJIUzI1NiIs...
+                    tokenType: Bearer
+                    expiresIn: 900
         '400':
           $ref: '#/components/responses/ValidationError'
         '401':
-          $ref: '#/components/responses/InvalidCredentials'          
+          $ref: '#/components/responses/InvalidCredentials'
         '429':
-          description: Demasiados intentos de inicio de sesión
+          description: Demasiados intentos fallidos de inicio de sesion
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
+                $ref: '#/components/schemas/Error'
   /api/auth/me:
     get:
       tags: [Auth]
@@ -1341,23 +1349,13 @@ paths:
     parameters:
       - $ref: '#/components/parameters/Id'
     patch:
-      tags:
-        - Users
-      summary: Asignar rol de usuario (DEMO)
+      tags: [Users]
+      summary: Asignar rol a un usuario (solo ADMIN)
       operationId: assignUserRole
-      description: Autorización educativa simulada con un header controlado por el cliente. No es segura para producción.
-      parameters:
-        - name: x-user-role
-          in: header
-          required: false
-          description: 'DEMO INSEGURA: sólo ROLE_ADMIN permite cambiar roles. No representa autenticación real.'
-          schema:
-            type: string
-            enum:
-              - ROLE_USER
-              - ROLE_ADMIN
-            examples:
-              - ROLE_ADMIN
+      description: >
+        Requiere Authorization Bearer con usuario ADMIN activo.
+        El rol del solicitante se verifica en el servidor; no se acepta
+        ningun encabezado de autorizacion simulado.
       requestBody:
         required: true
         content:
@@ -1367,7 +1365,7 @@ paths:
             examples:
               example:
                 value:
-                  role: ROLE_ADMIN
+                  role: DOCTOR
       responses:
         '200':
           description: Rol actualizado
@@ -1375,73 +1373,61 @@ paths:
             application/json:
               schema:
                 type: object
-                required:
-                  - data
+                required: [data]
                 properties:
                   data:
                     $ref: '#/components/schemas/User'
-              examples:
-                example:
-                  value:
-                    data:
-                      id: 1
-                      name: Ada Lovelace
-                      email: ada@example.com
-                      role: ROLE_ADMIN
         '400':
           $ref: '#/components/responses/ValidationError'
+        '401':
+          description: Access Token ausente, invalido o expirado
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/UserNotFound'
-  
   /api/auth/refresh:
     post:
       tags: [Auth]
-      summary: Renovar Access Token
+      summary: Renovar Access Token y rotar Refresh Token
       operationId: refreshAccessToken
       description: >
-        Utiliza la cookie HttpOnly refreshToken para
-        renovar el Access Token y rotar el Refresh Token.
+        No necesita body ni Bearer Token. Utiliza la cookie HttpOnly
+        refreshToken. Valida el hash y estado en PostgreSQL, revoca el token
+        utilizado y establece otro. Si se detecta reutilizacion de un token
+        ya revocado, se revocan las sesiones refresh activas del usuario.
       security:
         - refreshCookie: []
       responses:
-        "200":
-          description: Tokens renovados correctamente
+        '200':
+          description: Access Token renovado y cookie rotada
           headers:
             Set-Cookie:
-              description: Nueva cookie Refresh Token
+              description: Nueva cookie refreshToken HttpOnly, Secure en produccion
               schema:
                 type: string
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/AccessTokenResponse"
-        "401":
-          description: Refresh Token inválido, expirado o revocado
+                $ref: '#/components/schemas/AccessTokenResponse'
+        '401':
+          description: Refresh Token ausente, invalido, expirado o revocado
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Error"
+                $ref: '#/components/schemas/Error'
   /api/auth/logout:
     post:
       tags: [Auth]
-      summary: Cerrar sesión
+      summary: Cerrar sesion y revocar Refresh Token
       operationId: logout
       description: >
-        Revoca el Refresh Token actual y elimina
-        la cookie del cliente.
-      security:
-        - refreshCookie: []
+        Si existe una cookie refreshToken correspondiente a la sesion,
+        revoca su registro en PostgreSQL. Solicita borrar la cookie del
+        cliente y devuelve 204 incluso si no habia cookie.
+      security: []
       responses:
-        "204":
-          description: Sesión cerrada correctamente
-        "401":
-          description: No se pudo renovar la sesión con el token presentado
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
+        '204':
+          description: Sesion cerrada; sin cuerpo de respuesta
 components:
   parameters:
     Id:
@@ -1465,9 +1451,10 @@ components:
     refreshCookie:
       type: apiKey
       in: cookie
-      name: refreshtoken
+      name: refreshToken
       description: >
-        Refresh Token almacenado en una cookie HttpOnly.     
+        Cookie opaca HttpOnly, SameSite=Strict, Path=/api/auth y Secure
+        cuando NODE_ENV=production. Solo se guarda su SHA-256 en PostgreSQL.
   schemas:
     AccessTokenResponse:
       type: object
@@ -1492,37 +1479,27 @@ components:
     User:
       type: object
       additionalProperties: false
-      required:
-        - id
-        - name
-        - email
-        - role
+      required: [id, name, email, role]
       properties:
         id:
           type: integer
-          examples:
-            - 1
+          examples: [1]
         name:
           type: string
-          examples:
-            - Ada Lovelace
+          examples: [Ada Lovelace]
         email:
           type: string
           format: email
-          examples:
-            - ada@example.com
+          examples: [ada@example.com]
         role:
           type: string
-          examples:
-            - ROLE_USER
-          enum:
-            - ROLE_USER
-            - ROLE_ADMIN
+          enum: [ADMIN, DOCTOR, RECEPTIONIST]
+          examples: [RECEPTIONIST]
       examples:
         - id: 1
           name: Ada Lovelace
           email: ada@example.com
-          role: ROLE_USER
+          role: RECEPTIONIST
     UserInput:
       type: object
       additionalProperties: false
@@ -1533,7 +1510,7 @@ components:
       properties:
         name:
           type: string
-          minLength: 1
+          minLength: 2
           maxLength: 120
           examples:
             - Ada Lovelace
@@ -1560,7 +1537,7 @@ components:
       properties:
         name:
           type: string
-          minLength: 1
+          minLength: 2
           maxLength: 120
           examples:
             - Ada Lovelace
@@ -1604,18 +1581,14 @@ components:
     RoleInput:
       type: object
       additionalProperties: false
-      required:
-        - role
+      required: [role]
       properties:
         role:
           type: string
-          enum:
-            - ROLE_USER
-            - ROLE_ADMIN
-          examples:
-            - ROLE_ADMIN
+          enum: [ADMIN, DOCTOR, RECEPTIONIST]
+          examples: [DOCTOR]
       examples:
-        - role: ROLE_ADMIN
+        - role: DOCTOR
     Patient:
       type: object
       additionalProperties: false
@@ -2282,7 +2255,7 @@ components:
                   code: DOCTOR_HAS_APPOINTMENTS
                   message: Doctor has appointments and cannot be deleted
     Forbidden:
-      description: Rol insuficiente en la simulación con x-user-role
+      description: Usuario autenticado sin los permisos requeridos
       content:
         application/json:
           schema:
