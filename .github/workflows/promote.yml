@@ -1,0 +1,336 @@
+
+name: Promote
+
+on:
+  release:
+    types: [released]
+
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Versión a desplegar (ej. v1.0.1)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: production-promotion
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validar release y digest
+    runs-on: ubuntu-latest
+
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      image: ${{ steps.check.outputs.image }}
+      digest: ${{ steps.check.outputs.digest }}
+
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REQUESTED_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.event.release.tag_name }}
+
+    steps:
+      - name: Descargar historial
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Validar tag y artefacto publicado
+        id: check
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TAG="$REQUESTED_TAG"
+
+          # El workflow debe iniciarse desde un tag
+          if [[ "$GITHUB_REF" != refs/tags/v* ]]; then
+            echo "::error::Ejecutar el workflow desde un tag v*"
+            exit 1
+          fi
+
+          # Validación estricta de Semantic Versioning
+          node -e '
+            const tag = process.argv[1];
+            const re = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
+            if (!re.test(tag)) process.exit(1);
+          ' "$TAG" || {
+            echo "::error::Tag SemVer inválido: $TAG"
+            exit 1
+          }
+
+          git fetch origin main
+
+          COMMIT="$(git rev-parse "$TAG^{commit}")"
+
+          if ! git merge-base --is-ancestor "$COMMIT" origin/main; then
+            echo "::error::El tag no pertenece al historial de main"
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY,,}"
+
+          # Obtener el digest existente en GHCR
+          DIGEST="$(docker buildx imagetools inspect \
+            "$IMAGE:$VERSION" \
+            | awk '$1 == "Digest:" {print $2; exit}')"
+
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::No se pudo obtener un digest válido"
+            exit 1
+          fi
+
+          # Comprobar que el GitHub Release identifica
+          # exactamente la misma imagen
+          BODY="$(gh release view "$TAG" --json body --jq '.body')"
+
+          if [[ "$BODY" != *"$IMAGE@$DIGEST"* ]]; then
+            echo "::error::El digest no coincide con el GitHub Release"
+            exit 1
+          fi
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+          echo "Imagen verificada: $IMAGE@$DIGEST"
+
+  deploy:
+    name: Promover a production
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    environment:
+      name: production
+      url: ${{ vars.PRODUCTION_URL }}
+
+    env:
+      RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+      RAILWAY_PROJECT_ID: ${{ vars.RAILWAY_PROJECT_ID }}
+      RAILWAY_ENVIRONMENT_ID: ${{ vars.RAILWAY_ENVIRONMENT_ID }}
+      RAILWAY_SERVICE_ID: ${{ vars.RAILWAY_SERVICE_ID }}
+      PRODUCTION_URL: ${{ vars.PRODUCTION_URL }}
+      VERSION: ${{ needs.validate.outputs.version }}
+      IMAGE: ${{ needs.validate.outputs.image }}
+      DIGEST: ${{ needs.validate.outputs.digest }}
+
+    steps:
+      - name: Validar configuración de production
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for NAME in \
+            RAILWAY_TOKEN \
+            RAILWAY_PROJECT_ID \
+            RAILWAY_ENVIRONMENT_ID \
+            RAILWAY_SERVICE_ID \
+            PRODUCTION_URL
+          do
+            if [[ -z "${!NAME:-}" ]]; then
+              echo "::error::Falta la variable $NAME"
+              exit 1
+            fi
+          done
+
+      - name: Instalar Railway CLI
+        run: npm install -g @railway/cli
+
+      - name: Configurar imagen por digest
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE_REF="$IMAGE@$DIGEST"
+
+          RESULT="$(railway api '
+            mutation(
+              $serviceId: String!,
+              $environmentId: String!,
+              $image: String!
+            ) {
+              serviceInstanceUpdate(
+                serviceId: $serviceId,
+                environmentId: $environmentId,
+                input: { source: { image: $image } }
+              )
+            }
+          ' \
+            --raw-var serviceId="$RAILWAY_SERVICE_ID" \
+            --raw-var environmentId="$RAILWAY_ENVIRONMENT_ID" \
+            --raw-var image="$IMAGE_REF")"
+
+          echo "$RESULT" | jq -e \
+            '.data.serviceInstanceUpdate == true' > /dev/null
+
+          echo "image_ref=$IMAGE_REF" >> "$GITHUB_OUTPUT"
+
+      - name: Verificar imagen configurada
+        shell: bash
+        env:
+          IMAGE_REF: ${{ steps.source.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+
+          RESULT="$(railway api '
+            query(
+              $serviceId: String!,
+              $environmentId: String!
+            ) {
+              serviceInstance(
+                serviceId: $serviceId,
+                environmentId: $environmentId
+              ) {
+                serviceName
+                source { image }
+              }
+            }
+          ' \
+            --raw-var serviceId="$RAILWAY_SERVICE_ID" \
+            --raw-var environmentId="$RAILWAY_ENVIRONMENT_ID")"
+
+          ACTUAL="$(echo "$RESULT" | jq -r \
+            '.data.serviceInstance.source.image // empty')"
+
+          if [[ "$ACTUAL" != "$IMAGE_REF" ]]; then
+            echo "::error::Railway no guardó el digest esperado"
+            exit 1
+          fi
+
+          echo "Fuente verificada: $ACTUAL"
+
+      - name: Crear deployment
+        id: deployment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RESULT="$(railway api '
+            mutation(
+              $serviceId: String!,
+              $environmentId: String!
+            ) {
+              serviceInstanceDeployV2(
+                serviceId: $serviceId,
+                environmentId: $environmentId
+              )
+            }
+          ' \
+            --raw-var serviceId="$RAILWAY_SERVICE_ID" \
+            --raw-var environmentId="$RAILWAY_ENVIRONMENT_ID")"
+
+          ID="$(echo "$RESULT" | jq -r \
+            '.data.serviceInstanceDeployV2 // empty')"
+
+          if [[ -z "$ID" ]]; then
+            echo "::error::Railway no devolvió un deployment ID"
+            exit 1
+          fi
+
+          echo "id=$ID" >> "$GITHUB_OUTPUT"
+          echo "Deployment creado: $ID"
+
+      - name: Esperar deployment SUCCESS
+        shell: bash
+        env:
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.id }}
+        run: |
+          set -euo pipefail
+
+          STATUS="UNKNOWN"
+
+          for ATTEMPT in $(seq 1 90); do
+            RESULT="$(railway api '
+              query($id: String!) {
+                deployment(id: $id) {
+                  id
+                  status
+                }
+              }
+            ' --raw-var id="$DEPLOYMENT_ID")"
+
+            STATUS="$(echo "$RESULT" | jq -r \
+              '.data.deployment.status // "UNKNOWN"')"
+
+            echo "Estado del deployment: $STATUS"
+
+            case "$STATUS" in
+              SUCCESS)
+                break
+                ;;
+              FAILED|CRASHED|REMOVED|SKIPPED|CANCELED|CANCELLED)
+                echo "::error::Deployment terminó en $STATUS"
+                exit 1
+                ;;
+            esac
+
+            sleep 10
+          done
+
+          if [[ "$STATUS" != "SUCCESS" ]]; then
+            echo "::error::Deployment no terminó correctamente"
+            exit 1
+          fi
+
+      - name: Smoke test de producción
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BASE_URL="${PRODUCTION_URL%/}"
+
+          if [[ "$BASE_URL" != https://* ]]; then
+            echo "::error::PRODUCTION_URL debe usar HTTPS"
+            exit 1
+          fi
+
+          for ATTEMPT in $(seq 1 60); do
+            RESPONSE="$(curl -fsSL \
+              --connect-timeout 5 \
+              --max-time 10 \
+              "$BASE_URL/api/health" || true)"
+
+            STATUS="$(echo "$RESPONSE" | jq -r \
+              '.status // empty' 2>/dev/null || true)"
+
+            ACTUAL_VERSION="$(echo "$RESPONSE" | jq -r \
+              '.version // empty' 2>/dev/null || true)"
+
+            if [[ "$STATUS" == "ok" &&
+                  "$ACTUAL_VERSION" == "$VERSION" ]]; then
+              echo "Smoke test aprobado: version $VERSION"
+              exit 0
+            fi
+
+            sleep 10
+          done
+
+          echo "::error::Healthcheck no confirmó version $VERSION"
+          exit 1
+
+      - name: Resumen del despliegue
+        shell: bash
+        env:
+          DEPLOYMENT_ID: ${{ steps.deployment.outputs.id }}
+        run: |
+          {
+            echo "## Promoción a production"
+            echo ""
+            echo "| Campo | Valor |"
+            echo "|---|---|"
+            echo "| Versión | $VERSION |"
+            echo "| Imagen | $IMAGE@$DIGEST |"
+            echo "| Deployment | $DEPLOYMENT_ID |"
+            echo "| URL | $PRODUCTION_URL |"
+          } >> "$GITHUB_STEP_SUMMARY"
